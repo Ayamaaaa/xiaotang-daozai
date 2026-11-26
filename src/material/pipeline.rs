@@ -34,6 +34,7 @@ const FRAME_SIZE: u64 = size_of::<Frame>() as u64;
 
 impl Frame {
     fn uniform_bytes(&mut self) -> &[u8] {
+        // notch = (顶角半径, 底角半径, 是否刘海, 预留)；第四个槽位目前没人用。
         self.notch[3] = 0.0;
         self.count[2..].fill(0);
         self.motion[3] = 0.0;
@@ -636,7 +637,7 @@ mod tests {
         let capture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(SIDE as f32));
 
         // 使用同一宿主几何，对比收起、变化途中与展开三种尺寸。
-        for (expansion, width, height, radius, flare, flare_h) in [
+        for (expansion, width, height, radius, top_r, bottom_r) in [
             (0.0, 26.0, 12.0, 5.0, 5.0, 8.0),
             (0.5, 32.0, 23.0, 8.0, 8.0, 9.0),
             (1.0, 40.0, 32.0, 12.0, 9.0, 14.0),
@@ -660,7 +661,7 @@ mod tests {
                     capture: [0.0, 0.0, SIDE as f32, SIDE as f32],
                     body: geometry.body,
                     shape: [radius, expansion, -1.0, -1.0],
-                    notch: [flare, flare_h, 1.0, 0.0],
+                    notch: [top_r, bottom_r, 1.0, 0.0],
                     env: [0.0, 0.4, 1.0, 1.0],
                     ..Default::default()
                 };
@@ -670,7 +671,7 @@ mod tests {
                 let exact_pixels = render_pixels(&state, capture, exact_shape);
                 let glass_shape = glass.callback(capture, frame, &plate, dock).unwrap();
                 let glass_pixels = render_pixels(&state, capture, glass_shape);
-                let outline = crate::shape::outline_docked(body, dock, flare, flare_h, radius);
+                let outline = crate::shape::outline_docked(body, dock, top_r, bottom_r);
 
                 assert_eq!(
                     glass_pixels[4 * (SIDE * (SIDE / 2) + SIDE / 2) as usize + 3],

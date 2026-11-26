@@ -154,7 +154,8 @@ impl App {
                 paint::glass_disc(&card,x,y,radius,0.16+hover*0.74);
             } else if has && hover>0.01 {
                 let from=glass_gpu.then(||paint::chrome_mark(c));
-                c.faded(hover).circle(x,y,radius,Color32::from_white_alpha(if glass_gpu {14}else{20}));
+                // 背光向外散开，边缘不留硬轮廓：原来那块半透白圆片在深色岛体上边界很显眼。
+                c.hover_glow(x-radius,y-radius,radius*2.0,radius*2.0,hover);
                 if let Some(from)=from {paint::chrome_since(c,from);}
             }
             (response,card)
@@ -169,7 +170,7 @@ impl App {
         paint::skip(&next_card,258.0,y,1.0,ic);
         let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",has&&self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
         let (volume,muted)=self.music_volume_ui.unwrap_or((0,false));
-        paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
+        paint::speaker(&volume_card,367.0,y,volume,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
         let hint=if self.music_volume_ui.is_some(){format!("音乐应用音量 {volume}%{} · 点击展开 · 滚轮调节",if muted{"（已静音）"}else{""})}else{"暂无可调节的音乐音频会话".into()};
         let volume_button=volume_button.on_hover_text(hint);
         if c.live && has && self.music_volume_ui.is_some() {
@@ -177,7 +178,7 @@ impl App {
             if volume_button.hovered(){
                     let delta=c.ui.ctx().input(|i|i.raw_scroll_delta.y);
                     if delta.abs()>0.5 {
-                        self.change_music_volume(Transport::SetVolume((volume as f32+delta/120.0*4.0).round().clamp(0.0,100.0) as u32),cmds);
+                        self.change_music_volume(Transport::SetVolume((volume as f32+delta/120.0*2.0).round().clamp(0.0,100.0) as u32),cmds);
                     }
             }
         }
@@ -262,7 +263,7 @@ impl App {
             }
         }else if popup.live && panel.contains(ctx.pointer_hover_pos().unwrap_or(Pos2::ZERO)) {
             let delta=ctx.input(|i|i.raw_scroll_delta.y);
-            if delta.abs()>0.5{command=Some(Transport::SetVolume((volume as f32+delta/120.0*4.0).round().clamp(0.0,100.0) as u32));}
+            if delta.abs()>0.5{command=Some(Transport::SetVolume((volume as f32+delta/120.0*2.0).round().clamp(0.0,100.0) as u32));}
         }
         let mute=popup.hit(353.0,82.0,28.0,20.0,"m-volume-mute").on_hover_text(if muted{"恢复音乐音量"}else{"静音音乐，保留当前音量"});
         let (hover,press)=popup.hover_t(&mute);
@@ -283,11 +284,20 @@ impl App {
         popup.scaled(367.0,92.0,1.0-0.06*press).centered_text(367.0,92.0,if muted{"恢复"}else{"静音"},9.5,W::Semibold,theme::WHITE,H::Center);
     }
 
+    /// 当前行已经唱到第几个字。歌词只有行级时间戳，用「本行起点 → 下一行起点」的
+    /// 比例近似行内进度；末行按 4 秒兜底，避免整行一直不亮。
+    fn sung_chars(line:&crate::lyrics::LyricsLine,next:Option<f32>,pos:f32)->usize {
+        let span=(next.unwrap_or(line.t+4.0)-line.t).max(0.8);
+        let progress=((pos-line.t)/span).clamp(0.0,1.0);
+        (progress*line.text.chars().count() as f32).round() as usize
+    }
+
     fn draw_music_lyrics(&mut self,c:&Card) {
         let col=c.clipped(243.0,28.0,136.0,74.0);
         c.seg((233.0,32.0),(233.0,98.0),1.0,Color32::from_gray(35));
         if let Some(lyrics)=&self.ly.lyrics {
-            let current=if lyrics.synced {lyrics.index_at(self.lyric_position())}else{Some(0)};
+            let pos=self.lyric_position();
+            let current=if lyrics.synced {lyrics.index_at(pos)}else{Some(0)};
             let target=current.unwrap_or(0);
             let id=egui::Id::new("music-lyrics-scroll");
             if !self.ly.scroll_animation_started {
@@ -305,9 +315,20 @@ impl App {
                 let font=row.font(if active {12.0}else{10.0},if active {W::Semibold}else{W::Regular});
                 // 维语等从右往左的歌词：先按阅读顺序分行再逐行转换（#200）。
                 let text=crate::rtl_text::display_wrapped(&line.text,132.0*c.s,|s|row.painter.layout_no_wrap(s.to_owned(),font.clone(),ink).size().x).into_owned();
-                let mut job=egui::text::LayoutJob::simple(text,font,ink,132.0*c.s);
+                let mut job=egui::text::LayoutJob::default();
+                job.wrap.max_width=132.0*c.s;
                 job.wrap.max_rows=if active {3}else{1};
                 job.wrap.break_anywhere=true;
+                let total=text.chars().count();
+                // 从右往左的文字按显示顺序逐字点亮会反向，这类歌词整行点亮。
+                let rtl=text.chars().any(|ch|matches!(ch as u32,0x0600..=0x06FF|0x0750..=0x077F|0xFB50..=0xFDFF|0xFE70..=0xFEFF));
+                let sung=if !active {0} else if !lyrics.synced || rtl {total}
+                    else {Self::sung_chars(line,lyrics.lines.get(index+1).map(|next|next.t),pos).min(total)};
+                for (i,ch) in text.chars().enumerate() {
+                    // 未唱的字压到 45% 白：和已唱的纯白拉开层次，又不至于看不见。
+                    let color=if active&&i>=sung {Color32::from_gray(122)}else{ink};
+                    job.append(&ch.to_string(),0.0,egui::TextFormat{font_id:font.clone(),color,..Default::default()});
+                }
                 let galley=row.painter.layout_job(job);
                 let y=64.0+distance*29.0-galley.size().y/(2.0*c.s);
                 row.painter.galley(row.pos(246.0,y),galley,ink);
@@ -715,7 +736,7 @@ impl App {
             if selected {
                 c.fill(left, 11.5, *w, 17.0, 8.5, Color32::from_gray(88));
             } else if h > 0.01 {
-                c.fill(left, 11.5, *w, 17.0, 8.5, Color32::from_white_alpha((18.0 * h) as u8));
+                c.hover_glow(left, 11.5, *w, 17.0, h);
             }
             c.text(left + w / 2.0, 24.3, label, font, W::Bold, if selected { theme::WHITE } else { theme::GRAY }, H::Center);
             if r.clicked() && !selected {
@@ -831,7 +852,7 @@ impl App {
             let (h, pr) = row.hover_t(&r);
             let cc = row.faded(a).scaled(x, 66.0, 1.0 - 0.04 * pr);
             if h > 0.01 {
-                cc.fill(x - 31.0, 30.0, 62.0, 78.0, 10.0, Color32::from_white_alpha((16.0 * h) as u8));
+                cc.hover_glow(x - 31.0, 30.0, 62.0, 78.0, h);
             }
             let lift = -2.0 * h + (1.0 - appear) * 8.0;
             self.file_icon_at(&cc, p, x, 52.0 + lift, 36.0);

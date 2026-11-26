@@ -126,7 +126,7 @@ struct Frame {
   capture : vec4<f32>,   // 抓取矩形在屏幕上的物理坐标 x,y,w,h
   body    : vec4<f32>,   // 岛体在抓取矩形内的 x,y,w,h（物理像素）
   shape   : vec4<f32>,   // 圆角半径 px、展开程度 0..1、指针 x、指针 y（抓取矩形内 px）
-  notch   : vec4<f32>,   // 刘海外扩宽度 px、外扩高度 px、是否刘海、保留
+  notch   : vec4<f32>,   // 顶角半径 px、底角半径 px、是否刘海、保留
   env     : vec4<f32>,   // 时间 s、背景平均亮度 0..1、物理像素/逻辑点、是否透明交换链
   tint    : vec4<f32>,   // 封面主色 rgb、强度
   tex     : vec4<f32>,   // 底片纹理宽、高、有效区宽、高
@@ -155,7 +155,7 @@ struct Frame {
 struct MaterialIn { px : vec2<f32>, uv : vec2<f32> };   // px 为抓取矩形内的物理像素坐标
 fn param(i : u32) -> f32;                                 // 第 i 个插件参数
 fn rr_sdf(p : vec2<f32>, b : vec2<f32>, r : f32) -> f32; // 圆角矩形距离，b 为半宽高
-fn notch_sdf(p : vec2<f32>, b : vec2<f32>, r : f32, flare : f32, fh : f32) -> f32;
+fn notch_sdf(p : vec2<f32>, b : vec2<f32>, tr : f32, br : f32) -> f32;
 fn body_sdf(p : vec2<f32>) -> f32;        // 当前岛体轮廓，向内收缩 3 px，留给羽化和描边
 fn body_sdf_exact(p : vec2<f32>) -> f32;  // 当前岛体轮廓，不收缩，与窗口可见边缘一致
 fn sample_backdrop(px : vec2<f32>) -> vec3<f32>; // 按抓取矩形内像素坐标采样底片

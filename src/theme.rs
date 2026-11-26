@@ -1,7 +1,10 @@
 //! 配色、字体与字号。
 //!
-//! 字体：拉丁/数字用 Segoe UI（Windows 原生 UI 字体，与原版 DirectWrite 渲染同源），
-//! 中文回退到微软雅黑 UI，韩文回退到 Malgun Gothic。三档字重：常规 / 半粗 / 粗。
+//! 字体：拉丁/数字用 SF Pro（Text 三档 + Display 三档，编进 exe），
+//! 维语连写回退到 Segoe UI（它独占阿拉伯字母的「表现形式」字形，SF Pro 没有阿拉伯字形），
+//! 中文回退到微软雅黑 UI，韩文回退到 Malgun Gothic，藏文回退到微软喜马拉雅体。
+//! 三档字重：常规 / 半粗 / 粗。
+//! 数字形状两套：Text 档是等宽数字（顶栏秒数不抖动），Display 档是比例数字（大数字更窄）。
 //! 非 Windows（开发机、录屏）按 `DAOZAI_FONT_DIR` → 常见系统路径依次查找
 //! 度量兼容的 Selawik 与 Noto Sans SC。
 
@@ -48,7 +51,23 @@ pub enum W {
     Bold,
 }
 
+/// 大字号用 SF Pro Display：SF Pro 按光学尺寸分 Text / Display 两套，
+/// Display 的字面更大更饱满，只给大字号用。
+/// 阈值卡在 15.6 是三处排版约束挤出来的，改动前先想清楚：
+/// - 药丸时钟 15.5pt 必须留在 Text 档：Text 的数字做了等宽处理，顶栏秒数才不会每秒改变占位宽度；
+/// - 额度环的「100%」在 22pt：Display 的比例数字比 Text 的等宽数字窄约 15%，用 Text 会顶到环上；
+/// - 邮件验证码在 23pt 量宽、缩到约 15.7pt 绘制：缩完必须还在 Display 档，换成 Text 字会变宽、挤进邮件列表。
+/// 所以阈值只能落在 15.5 与 15.7 之间。
+const DISPLAY_MIN_SIZE: f32 = 15.6;
+
 pub fn font(size: f32, w: W) -> FontId {
+    if size >= DISPLAY_MIN_SIZE {
+        return match w {
+            W::Regular => FontId::new(size, FontFamily::Name("display".into())),
+            W::Semibold => FontId::new(size, FontFamily::Name("display-semibold".into())),
+            W::Bold => FontId::new(size, FontFamily::Name("display-bold".into())),
+        };
+    }
     match w {
         W::Regular => FontId::proportional(size),
         W::Semibold => FontId::new(size, FontFamily::Name("semibold".into())),
@@ -214,9 +233,43 @@ fn font_bytes(path:&Path)->Option<&'static [u8]>{
 /// 微软喜马拉雅体的字形比同字号的中文小一圈，放大后藏文与中文、英文大致等高。
 const TIBETAN_SCALE: f32 = 1.35;
 
+/// SF Pro 文本档（常规 / 半粗 / 粗）：拉丁字母与数字的主力字体。
+/// 整进 exe 而不是运行时读盘：应用内更新只替换 exe，从磁盘读会丢字体。
+const SF_PRO_TEXT: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/SFPro-Text-Regular.otf"),
+    include_bytes!("../assets/fonts/SFPro-Text-Semibold.otf"),
+    include_bytes!("../assets/fonts/SFPro-Text-Bold.otf"),
+];
+/// SF Pro 展示档：字面更大更饱满，只给超大字号用。
+const SF_PRO_DISPLAY: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/SFPro-Display-Regular.otf"),
+    include_bytes!("../assets/fonts/SFPro-Display-Semibold.otf"),
+    include_bytes!("../assets/fonts/SFPro-Display-Bold.otf"),
+];
+
+/// 苹方：中文主力。SF Pro 没有汉字，界面九成是中文，只换拉丁等于没换，
+/// 所以中文也换成 Apple 自家的苹方，和 SF Pro 同气质。
+/// 只收 GB2312 常用字（scripts/subset-pingfang.py），生僻字由链后面的系统雅黑兜底。
+const PINGFANG: [&[u8]; 3] = [
+    include_bytes!("../assets/fonts/PingFangSC-Regular.ttf"),
+    include_bytes!("../assets/fonts/PingFangSC-Medium.ttf"),
+    include_bytes!("../assets/fonts/PingFangSC-Bold.ttf"),
+];
+
+/// 把编进 exe 的字体字节挂进字体表。`from_static` 让字节数保持借用，
+/// 多个排版上下文共用同一份，不会各自复制一份。
+fn embed_static(fonts:&mut FontDefinitions, key:&str, bytes:&'static [u8]) {
+    let mut d = FontData::from_static(bytes);
+    d.index = 0;
+    d.tweak.scale = 1.0;
+    fonts.font_data.insert(key.to_owned(), Arc::new(d));
+}
+
 fn build_fonts()->FontDefinitions {
     let dirs = font_dirs();
-    let latin = [
+    // Segoe UI 仍要留在链里：维语的阿拉伯字母「表现形式」（U+FE80–U+FEFF）只有它提供，
+    // SF Pro 完全没有阿拉伯字形，链里少了它维语会变成方框。
+    let segoe = [
         find(&[("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs),
         find(&[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)], &dirs),
         find(&[("segoeuib.ttf", 0), ("selawkb.ttf", 0)], &dirs),
@@ -250,21 +303,45 @@ fn build_fonts()->FontDefinitions {
         Some(key)
     };
 
+    // 这些字体都是静态字节：Arc 共享给所有排版上下文，不会每个上下文复制一份。
+    for (i, bytes) in SF_PRO_TEXT.iter().enumerate() {
+        embed_static(&mut fonts, &format!("sfpro{i}"), bytes);
+    }
+    for (i, bytes) in SF_PRO_DISPLAY.iter().enumerate() {
+        embed_static(&mut fonts, &format!("sfpro-display{i}"), bytes);
+    }
+    for (i, bytes) in PINGFANG.iter().enumerate() {
+        embed_static(&mut fonts, &format!("pingfang{i}"), bytes);
+    }
+
     let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let families = [
-        FontFamily::Proportional,
-        FontFamily::Name("semibold".into()),
-        FontFamily::Name("bold".into()),
+    // 家族 = (名字, 字重档, 是否展示档)。展示档在最前面多挂一档 SF Pro Display，
+    // 其余回退顺序与常规档一致：中文 / 韩文 / 藏文 / 框架内置。
+    let families: [(FontFamily, usize, bool); 6] = [
+        (FontFamily::Proportional, 0, false),
+        (FontFamily::Name("semibold".into()), 1, false),
+        (FontFamily::Name("bold".into()), 2, false),
+        (FontFamily::Name("display".into()), 0, true),
+        (FontFamily::Name("display-semibold".into()), 1, true),
+        (FontFamily::Name("display-bold".into()), 2, true),
     ];
-    for (i, fam) in families.iter().enumerate() {
+    for (fam, weight, display) in families {
         let mut list = Vec::new();
-        if let Some(k) = add(&mut fonts, &latin[i], format!("latin{i}")) {
+        if display {
+            list.push(format!("sfpro-display{weight}"));
+            list.push(format!("sfpro{weight}"));
+        } else {
+            list.push(format!("sfpro{weight}"));
+        }
+        if let Some(k) = add(&mut fonts, &segoe[weight], format!("segoe{weight}")) {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &cjk[i], format!("cjk{i}")) {
+        // 中文：苹方在前给出 Apple 观感，系统雅黑在后兜住苹方子集没有的生僻字。
+        list.push(format!("pingfang{weight}"));
+        if let Some(k) = add(&mut fonts, &cjk[weight], format!("cjk{weight}")) {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &korean[usize::from(i > 0)], format!("korean{i}")) {
+        if let Some(k) = add(&mut fonts, &korean[usize::from(weight > 0)], format!("korean{weight}")) {
             list.push(k);
         }
         if let Some(k) = add(&mut fonts, &tibetan, "tibetan".into()) {
@@ -274,7 +351,7 @@ fn build_fonts()->FontDefinitions {
             list.push(k);
         }
         list.extend(builtin.iter().cloned());
-        fonts.families.insert(fam.clone(), list);
+        fonts.families.insert(fam, list);
     }
     fonts
 }
@@ -322,6 +399,63 @@ mod tests {
                     assert!(ctx.fonts(|f|f.has_glyph(&font,ch)),"缺少字形：U+{:04X}，字体：{font:?}",ch as u32);
                 }
             }
+        });
+    }
+
+    /// 中文必须先命中内嵌苹方：汉字都是全角同宽，宽度比对分不出来，
+    /// 但 egui 按家族顺序取第一个有字形的字体，所以「苹方在雅黑之前 + 苹方有该字形」
+    /// 就等价于「中文一定用苹方」。少了这一步，界面九成中文仍是雅黑，换字体等于没换。
+    #[cfg(windows)]
+    #[test]
+    fn chinese_prefers_embedded_pingfang_over_system_yahei(){
+        let fonts=super::shared_fonts();
+        for key in ["pingfang0","pingfang1","pingfang2"]{
+            assert!(fonts.font_data.contains_key(key),"缺少苹方字面：{key}");
+        }
+        for family in [eframe::egui::FontFamily::Proportional,eframe::egui::FontFamily::Name("bold".into())]{
+            let chain=fonts.families.get(&family).unwrap();
+            let pingfang=chain.iter().position(|k|k.starts_with("pingfang")).expect("链里缺少苹方");
+            let yahei=chain.iter().position(|k|k.starts_with("cjk")).expect("链里缺少雅黑兜底");
+            assert!(pingfang<yahei,"苹方必须排在雅黑之前，否则中文仍走雅黑：苹方={pingfang} 雅黑={yahei}");
+        }
+        let ctx=eframe::egui::Context::default();
+        ctx.set_fonts(fonts.clone());
+        let _=ctx.run(Default::default(),|ctx|{
+            let font=super::font(14.0,super::W::Regular);
+            for ch in "通用外观位置页面管理音乐岛仔设置天气系统性能剪贴板待办与置物消息提醒邮箱日程无线设备关于跟随主屏顶部底部左侧右侧恢复居中".chars(){
+                assert!(ctx.fonts(|f|f.has_glyph(&font,ch)),"苹方子集缺字，会掉回雅黑：{ch}");
+            }
+        });
+    }
+
+    /// 拉丁字母必须先命中 SF Pro 而不是系统 Segoe UI：两者字宽不同，
+    /// 用同一字符在两套字体表里的排版宽度做对比，确认 SF Pro 真的排在链首。
+    #[cfg(windows)]
+    #[test]
+    fn sf_pro_is_loaded_and_latin_glyphs_prefer_it_over_segoe_ui(){
+        let fonts=super::shared_fonts();
+        for key in ["sfpro0","sfpro1","sfpro2","sfpro-display0","sfpro-display1","sfpro-display2"]{
+            assert!(fonts.font_data.contains_key(key),"缺少 SF Pro 字面：{key}");
+        }
+        // Proportional（egui 内置家族）首位必须是 SF Pro Text Regular，维语的 Segoe UI 紧随其后。
+        let proportional=fonts.families.get(&eframe::egui::FontFamily::Proportional).unwrap();
+        assert_eq!(proportional.first().map(String::as_str),Some("sfpro0"),"Proportional 家族应先放 SF Pro");
+        assert!(proportional.iter().any(|k|k.starts_with("segoe")),"Segoe UI 必须留在链里给维语兜底");
+        // 只留 Segoe UI 的对照家族：拉丁字母的宽度应与正式字体表不同，说明正式表用的是 SF Pro。
+        let mut segoe_only=fonts.clone();
+        segoe_only.families.insert(eframe::egui::FontFamily::Proportional,vec!["segoe0".to_owned()]);
+        let ctx=eframe::egui::Context::default();
+        ctx.set_fonts(fonts.clone());
+        let ctx_segoe=eframe::egui::Context::default();
+        ctx_segoe.set_fonts(segoe_only);
+        let _=ctx.run(Default::default(),|ctx|{
+            let _=ctx_segoe.run(Default::default(),|ctx_segoe|{
+                let font=eframe::egui::FontId::new(40.0,eframe::egui::FontFamily::Proportional);
+                let width=ctx.fonts(|f|f.glyph_width(&font,'A'));
+                let width_segoe=ctx_segoe.fonts(|f|f.glyph_width(&font,'A'));
+                assert!(width>0.0&&width_segoe>0.0,"两个家族都应能排出字母");
+                assert!((width-width_segoe).abs()>0.01,"拉丁字母宽度与纯 Segoe UI 相同，说明没有优先命中 SF Pro：{width} vs {width_segoe}");
+            });
         });
     }
 

@@ -188,6 +188,52 @@ impl<'a> Card<'a> {
     pub fn circle(&self, x: f32, y: f32, r: f32, color: Color32) {
         self.painter.circle_filled(self.pos(x, y), r * self.s, color);
     }
+
+    /// 椭圆版径向柔光：`glow` 只能画正圆，胶囊形状的按钮背光要按宽高拉伸才不会在两端露边。
+    pub fn glow_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, peak: f32) {
+        if peak <= 0.002 || rx <= 0.0 || ry <= 0.0 {
+            return;
+        }
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(self.pos(cx, cy), Color32::from_white_alpha((peak * 255.0) as u8));
+        let n = 40;
+        for i in 0..=n {
+            let a = TAU * i as f32 / n as f32;
+            // 58% 处还留四成半亮度：衰减太平会糊成一块，太陡就变成聚光灯，
+            // 这个比例在深色面板上看起来是一团散开的光。
+            mesh.colored_vertex(
+                self.pos(cx + rx * 0.58 * a.cos(), cy + ry * 0.58 * a.sin()),
+                Color32::from_white_alpha((peak * 0.45 * 255.0) as u8),
+            );
+            mesh.colored_vertex(
+                self.pos(cx + rx * a.cos(), cy + ry * a.sin()),
+                Color32::TRANSPARENT,
+            );
+        }
+        for i in 0..n as u32 {
+            let (m0, o0, m1, o1) = (1 + i * 2, 2 + i * 2, 3 + i * 2, 4 + i * 2);
+            mesh.add_triangle(0, m0, m1);
+            mesh.add_triangle(m0, o0, o1);
+            mesh.add_triangle(m0, o1, m1);
+        }
+        self.painter.add(mesh);
+    }
+
+    /// 给一块矩形区域铺悬停背光：光晕半径按控件尺寸外扩，控件越大光越散。
+    /// `t` 是 0..1 的悬停强度（通常来自 `hover_t`）。
+    pub fn hover_glow(&self, x: f32, y: f32, w: f32, h: f32, t: f32) {
+        if t <= 0.004 {
+            return;
+        }
+        let spread = (w.min(h) * 0.34).clamp(4.0, 10.0);
+        self.glow_ellipse(
+            x + w * 0.5,
+            y + h * 0.5,
+            w * 0.5 + spread,
+            h * 0.5 + spread,
+            0.088 * t,
+        );
+    }
     pub fn ring(&self, x: f32, y: f32, r: f32, width: f32, color: Color32) {
         self.painter.circle_stroke(self.pos(x, y), r * self.s, Stroke::new(width * self.s, color));
     }
@@ -478,7 +524,8 @@ pub(crate) fn material_capsule<'a>(
             let inner = c.scaled(x + w * 0.5, y + h * 0.5, scale);
             if hover > 0.01 {
                 let from = chrome_mark(c);
-                inner.fill(x, y, w, h, h * 0.5, Color32::from_white_alpha((12.0 + 16.0 * hover) as u8));
+                // 从按钮中心向外散开的背光，边缘不留硬轮廓。
+                inner.glow_ellipse(x + w * 0.5, y + h * 0.5, w * 0.5 + 7.0, h * 0.5 + 7.0, 0.075 + 0.06 * hover);
                 chrome_since(c, from);
             }
             (response, inner)
@@ -649,15 +696,20 @@ pub fn playback_bars(c:&Card,cx:f32,cy:f32,time:f64,playing:bool,color:Color32) 
     }
 }
 
-pub fn speaker(c:&Card,cx:f32,cy:f32,muted:bool,color:Color32) {
+/// 音量图标随音量分级：静音或 0% 画叉，音量越大弧线越多。
+pub fn speaker(c:&Card,cx:f32,cy:f32,volume:u32,muted:bool,color:Color32) {
     c.fill(cx-7.0,cy-2.8,4.0,5.6,0.8,color);
     c.poly(&[(cx-4.0,cy-2.8),(cx+0.5,cy-6.0),(cx+0.5,cy+6.0),(cx-4.0,cy+2.8)],color);
-    if muted {
+    if muted || volume==0 {
         c.seg((cx+4.0,cy-2.7),(cx+9.0,cy+2.7),1.4,color);
         c.seg((cx+4.0,cy+2.7),(cx+9.0,cy-2.7),1.4,color);
     } else {
-        c.arc(cx-0.8,cy,5.4,-0.7,0.7,1.4,color);
-        c.arc(cx-0.8,cy,8.5,-0.7,0.7,1.4,alpha(color,0.6));
+        // 低/中/高三档：1 条、2 条、3 条弧线，外圈越远越淡。
+        let arcs=if volume<=33 {1} else if volume<=66 {2} else {3};
+        for (i,(r,opacity)) in [(5.4,1.0),(8.5,0.66),(11.0,0.38)].into_iter().enumerate() {
+            if i>=arcs {break;}
+            c.arc(cx-0.8,cy,r,-0.7,0.7,1.4,alpha(color,opacity));
+        }
     }
 }
 

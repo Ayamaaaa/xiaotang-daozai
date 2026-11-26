@@ -28,20 +28,48 @@ fn rr_sdf(p : vec2<f32>, b : vec2<f32>, r : f32) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-fn daozai_notch_sdf(p : vec2<f32>, b : vec2<f32>, r : f32, flare : f32, fh : f32) -> f32 {
-    let t = clamp((p.y + b.y) / fh, 0.0, 1.0);
-    let wing = flare * pow(1.0 - t, 2.4);
-    let hx = b.x + wing;
-    if (p.y > b.y - r) {
-        let qx = max(abs(p.x) - (b.x - r), 0.0);
-        let qy = abs(p.y) - (b.y - r);
-        return length(vec2<f32>(qx, max(qy, 0.0))) - r;
+// 刘海轮廓的顶角 / 底角半径，限幅规则与宿主 shape::radii 一致，
+// 保证 GPU 与宿主画出的轮廓是同一套形状。
+fn notch_radii(b : vec2<f32>, tr : f32, br : f32) -> vec2<f32> {
+    let cap = min(2.0 * b.y, b.x);
+    let sum = tr + br;
+    if (sum > cap && sum > 0.0) {
+        let k = cap / sum;
+        return vec2<f32>(tr * k, br * k);
     }
-    return max(abs(p.x) - hx, abs(p.y) - b.y);
+    return vec2<f32>(tr, br);
 }
 
-fn notch_sdf(p : vec2<f32>, b : vec2<f32>, r : f32, flare : f32, fh : f32) -> f32 {
-    return daozai_notch_sdf(p, b, r, flare, max(fh, 1.0));
+// 轮廓在高度 y 处的半宽。参考 boring.notch 的 NotchShape：
+// 顶角是二次贝塞尔，x = b.x − tr·(2t − t²)、y = −b.y + tr·t²（从最外点向内收）；
+// 底角是二次贝塞尔，x = b.x − tr − br·(1 − s)²、s = (b.y − y)/br。
+// 两条曲线的 y 都关于参数单调，所以半宽可以直接解析求出，不用把曲线离散成折线：
+// GPU 侧没有离散误差，宿主 shape::sections 把曲线采样成行表，直线段与真曲线的
+// 最大偏差约 0.025pt（顶角 14 段、底角 16 段时），远小于一个物理像素。
+fn notch_half_width(y : f32, b : vec2<f32>, tr : f32, br : f32) -> f32 {
+    let hx = b.x - tr;
+    if (tr > 0.0 && y <= -b.y + tr) {
+        let t = sqrt(clamp((y + b.y) / tr, 0.0, 1.0));
+        return b.x - tr * (2.0 * t - t * t);
+    }
+    if (br > 0.0 && y >= b.y - br) {
+        let s = clamp((b.y - y) / br, 0.0, 1.0);
+        let u = 1.0 - sqrt(s);
+        return hx - br * u * u;
+    }
+    return hx;
+}
+
+fn daozai_notch_sdf(p : vec2<f32>, b : vec2<f32>, tr : f32, br : f32) -> f32 {
+    let hw = notch_half_width(p.y, b, tr, br);
+    // 轮廓由「半宽 + 上下边界」三个约束共同决定，取最大即得带符号距离；
+    // 符号与宿主 shape::sections 完全一致，幅值在竖边与底角处就是真实距离。
+    return max(abs(p.x) - hw, max(-b.y - p.y, p.y - b.y));
+}
+
+fn notch_sdf(p : vec2<f32>, b : vec2<f32>, tr : f32, br : f32) -> f32 {
+    let r = notch_radii(b, max(tr, 0.0), max(br, 0.0));
+    return daozai_notch_sdf(p, b, r.x, r.y);
 }
 
 fn daozai_body_sdf(p : vec2<f32>, inset : f32, minimum : f32) -> f32 {
@@ -59,12 +87,9 @@ fn daozai_body_sdf(p : vec2<f32>, inset : f32, minimum : f32) -> f32 {
         } else if (frame.count.y == 3u) {
             local.y = -local.y;
         }
-        if (inset == 0.0) {
-            // 按宿主 shape::sections 的逻辑点限幅，保证展开过程中的肩部位置一致。
-            let fh = max(min(frame.notch.y, half_size.y), 0.5 * frame.env.z);
-            return daozai_notch_sdf(local, half_size, radius, frame.notch.x, max(fh, 0.0001));
-        }
-        return notch_sdf(local, half_size, radius, frame.notch.x, frame.notch.y);
+        // 顶角与底角都按宿主 shape::radii 的规则限幅，两侧形状才能对齐。
+        let r = notch_radii(half_size, max(frame.notch.x - inset, 0.0), max(frame.notch.y - inset, 0.0));
+        return daozai_notch_sdf(local, half_size, r.x, r.y);
     }
     return rr_sdf(local, half_size, radius);
 }

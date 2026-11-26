@@ -1,3 +1,20 @@
+SF Pro 字体子集（Apple 专有字体）
+https://developer.apple.com/fonts/
+
+assets/fonts/ 下的 SFPro-Text-*.otf 与 SFPro-Display-*.otf 六个文件来自 Apple 的 SF Pro，
+由 scripts/subset-sf-pro.py 子集化而来，只保留拉丁字母、数字与常用符号（每档 611 个字形）。
+SF Pro 是 Apple 的专有字体，版权归 Apple 所有，按 Apple 字体许可仅可用于 Apple 平台上的界面开发，
+不随本 MIT 项目再分发；如需对外分发这些字体文件，请自行向 Apple 取得授权。
+
+苹方字体子集（Apple 专有字体）
+https://developer.apple.com/fonts/
+
+assets/fonts/ 下的 PingFangSC-Regular/Medium/Bold.ttf 三个文件来自 Apple 的苹方（PingFang SC），
+由 scripts/subset-pingfang.py 子集化而来，只保留 GB2312 常用字与常用符号（每档 7844 个字形）。
+SF Pro 没有汉字，界面上的中文靠它，两者是 Apple 的官方搭配。
+苹方同样是 Apple 的专有字体，版权归 Apple 所有，不随本 MIT 项目再分发；
+如需对外分发这些字体文件，请自行向 Apple 取得授权。
+
 Google Antigravity 品牌标识
 assets/ai-icons/antigravity.svg 使用 Google Antigravity 官方单色图标，保留透明背景。
 官方素材：https://antigravity.google/press

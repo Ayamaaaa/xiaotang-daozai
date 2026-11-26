@@ -44,13 +44,13 @@ impl crate::app::App {
         let body=Rect::from_min_size(origin,Vec2::new(layout.width*scale,30.0*scale));
         let fill=self.preview_fill();
         if pill {ui.painter().rect_filled(body,15.0*scale,fill);}
-        else {crate::shape::fill(ui.painter(),body,8.0*scale,10.0*scale,12.0*scale,fill,1.0/ui.ctx().pixels_per_point());}
+        else {crate::shape::fill(ui.painter(),body,crate::app::RAD_TOP*scale,crate::app::RAD_BOTTOM*scale,fill,1.0/ui.ctx().pixels_per_point());}
         if self.effective_skin().is_glass() {
             let rim=egui::Stroke::new(1.0_f32,Color32::from_white_alpha(60));
             if pill {ui.painter().rect_stroke(body,15.0*scale,rim,egui::StrokeKind::Inside);}
             else {
                 let edge=Rect::from_min_max(body.min+Vec2::new(0.5,0.0),body.max-Vec2::new(0.5,0.5));
-                ui.painter().add(egui::Shape::line(crate::shape::outline(edge,8.0*scale,10.0*scale,12.0*scale-0.5),rim));
+                ui.painter().add(egui::Shape::line(crate::shape::outline(edge,crate::app::RAD_TOP*scale,(crate::app::RAD_BOTTOM*scale-0.5).max(0.0)),rim));
             }
         }
         let content_from=crate::skin_paint::shape_count(ui.ctx(),ui.layer_id());

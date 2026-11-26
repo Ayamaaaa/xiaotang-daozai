@@ -77,9 +77,17 @@ mod platform {
             let mut id=[0u16;512];let mut length=id.len() as u32;
             let result=GetApplicationUserModelId(process,&mut length,PWSTR(id.as_mut_ptr()));
             let _=CloseHandle(process);
-            result.is_ok() && length>0 && (length as usize)<=id.len()
-                && String::from_utf16_lossy(&id[..length as usize-1]).eq_ignore_ascii_case(source)
+            if result.is_err() || length==0 || (length as usize)>id.len(){return false;}
+            // 按包族（AUMID 里 `!` 之前的部分）比对，不只比完整 AUMID。
+            // 打包应用常把真正出声的音频流放在同包的另一个组件里：Apple Music 的
+            // `!App` 只是一条占位会话，音乐实际走 `!LibraryServer`，只改前者等于没改。
+            package_family(&String::from_utf16_lossy(&id[..length as usize-1])).eq_ignore_ascii_case(package_family(source))
         }
+    }
+
+    /// AUMID 形如 `PackageFamilyName!AppId`，取出包族名；没有 `!` 时原样返回。
+    pub(super) fn package_family(aumid:&str)->&str {
+        aumid.split('!').next().unwrap_or(aumid)
     }
 
     pub fn sessions(source:&str)->Vec<ISimpleAudioVolume> {
@@ -156,6 +164,19 @@ pub fn set_mute(_source:&str,_muted:bool)->bool{false}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn packaged_players_match_the_whole_package_not_only_the_entry_app(){
+        // Apple Music 的 `!App` 只是占位会话，音乐实际走同包的 `!LibraryServer`（#音量无效）。
+        // 按包族比对，才能把真正出声的那条会话一起调。
+        let source="AppleInc.AppleMusicWin_nzyj5cx40ttqa!App";
+        assert_eq!(super::platform::package_family(source),"AppleInc.AppleMusicWin_nzyj5cx40ttqa");
+        assert_eq!(super::platform::package_family("AppleInc.AppleMusicWin_nzyj5cx40ttqa!LibraryServer"),
+            super::platform::package_family(source));
+        assert_ne!(super::platform::package_family("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+            super::platform::package_family(source));
+        assert_eq!(super::platform::package_family("no-package-name"),"no-package-name");
+    }
     #[test]
     fn player_names_require_an_exact_executable_or_packaged_identity(){
         for (source,exe) in [("QQMusic.exe","qqmusic.exe"),("Tencent.QQMusic","qqmusic.exe"),("kugou","kugou.exe"),("汽水音乐","sodamusic.exe")]{assert_eq!(executable(source).as_deref(),Some(exe));}

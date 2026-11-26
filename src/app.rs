@@ -48,9 +48,18 @@ pub(crate) const HUD_TRACK_X: f32 = 48.0;
 pub(crate) const HUD_TRACK_W: f32 = 150.0;
 pub const BAR_W_MIN: f32 = 44.0; // 极简小条
 pub const BAR_H_MIN: f32 = 4.5;
-pub const FLARE: f32 = 17.6; // 顶部外翻肩宽
-pub const FLARE_H: f32 = 16.0; // 外翻收敛高度
-pub const RAD: f32 = 33.0; // 底部圆角
+/// 刘海轮廓的上下不对称圆角半径（形状参考 boring.notch 的 NotchShape）。
+///
+/// 参考实现闭合态取 6/14、展开态取 19/24，对应它自己的 185×32 与 640×190；
+/// 岛仔尺寸不同，按高度比例换算：收起 30/32、展开 140/190。
+/// 展开态的顶角再收到 11：顶角内收会把竖边往里挪，而展开面板最右侧的设置齿轮
+/// 离边只有 11 点，竖边必须让开它。
+pub const RAD_TOP: f32 = 5.6; // 收起态顶角半径
+pub const RAD_BOTTOM: f32 = 13.1; // 收起态底角半径
+pub const RAD_TOP_OPEN: f32 = 11.0; // 展开态顶角半径
+pub const RAD_BOTTOM_OPEN: f32 = 17.7; // 展开态底角半径
+/// 轮廓不再向外扩，窗口区域只要给投影与描边留出这点余量。
+const SHADOW_PAD: f32 = 12.0;
 pub const WIN_W: f32 = 640.0; // 窗口（透明画布）
 pub const CANVAS_W: f32 = WIN_W + 320.0; // 保留右侧通知及阴影的完整空间，原岛仍按 WIN_W 定位。
 pub const WIN_H: f32 = 378.0 + PAGE_SHORTCUT_ROW_H; // 性能页展开 360 高，再留出投影
@@ -246,10 +255,10 @@ pub enum Cmd {
 pub enum GlassShape {
     /// 任意闭合轮廓。
     Outline(Vec<Pos2>),
-    /// 岛体 / 通知胶囊：顶部外翻肩部 + 竖直侧边 + 底部圆角（参数同 `shape::fill`）。
-    Notch { rect: Rect, flare: f32, flare_h: f32, radius: f32 },
-    /// 停靠在左右边缘的岛体：肩部沿屏幕边缘展开（参数同 `shape::fill_docked`）。
-    Docked { rect: Rect, dock: model::Dock, flare: f32, flare_h: f32, radius: f32 },
+    /// 岛体 / 通知胶囊：上下不对称的圆角矩形，顶角内收、底角外扩（参数同 `shape::fill`）。
+    Notch { rect: Rect, top_r: f32, bottom_r: f32 },
+    /// 停靠在左右边缘的岛体：顶边贴着屏幕边缘（参数同 `shape::fill_docked`）。
+    Docked { rect: Rect, dock: model::Dock, top_r: f32, bottom_r: f32 },
     /// 圆角矩形（通知详情、提示、浮动确认）。
     Round(Rect, f32),
 }
@@ -259,9 +268,9 @@ impl GlassShape {
     pub fn outline(&self) -> Vec<Pos2> {
         match self {
             Self::Outline(points) => points.clone(),
-            Self::Notch { rect, flare, flare_h, radius } => shape::outline(*rect, *flare, *flare_h, *radius),
-            Self::Docked { rect, dock, flare, flare_h, radius } => shape::outline_docked(*rect, *dock, *flare, *flare_h, *radius),
-            Self::Round(r, radius) => shape::outline(*r, 0.0, 0.5, *radius),
+            Self::Notch { rect, top_r, bottom_r } => shape::outline(*rect, *top_r, *bottom_r),
+            Self::Docked { rect, dock, top_r, bottom_r } => shape::outline_docked(*rect, *dock, *top_r, *bottom_r),
+            Self::Round(r, radius) => shape::outline(*r, 0.0, *radius),
         }
     }
 }
@@ -276,18 +285,23 @@ pub struct BlurPiece {
     pub radius: f32,
 }
 
+/// 底角的二次贝塞尔没法用圆角矩形精确表达：同半径的圆弧在两端正好相切、
+/// 中间却比贝塞尔内缩 6%。把圆角半径缩到 0.94 倍、圆心沿对角线内移，
+/// 最大偏差降到 0.037 倍半径（展开态约 0.65pt），只剩一点点没糊到。
+const ARC_FIT: f32 = 0.94;
+
 /// 把毛玻璃轮廓拆成合成引擎能直接表达的圆角矩形块：
-/// 主体向上多延伸一个圆角半径，让顶部两角落在窗口外，只留下底部圆角；
-/// 外翻的肩部按物理像素逐行拼出（相邻同宽的行合并），边缘误差不超过半个像素。
+/// 主体是竖边之间的整块，底角单独一块圆角矩形；
+/// 顶角是内收的曲线，按物理像素逐行拼出左右两片（相邻同宽的行合并），边缘误差不超过半个像素。
 pub fn blur_pieces(shapes: &[GlassShape], ppp: f32) -> Vec<BlurPiece> {
     let mut out = Vec::new();
     for shape in shapes {
         match shape {
-            GlassShape::Docked { rect, dock, flare, flare_h, radius } => {
+            GlassShape::Docked { rect, dock, top_r, bottom_r } => {
                 if rect.width() <= 0.0 || rect.height() <= 0.0 { continue; }
                 // 在贴顶坐标系里按刘海拆块，再把每块映射到当前停靠边。
                 let (map, frame) = shape::EdgeMap::of(*rect, *dock);
-                let mut pieces = blur_pieces(&[GlassShape::Notch { rect: frame, flare: *flare, flare_h: *flare_h, radius: *radius }], ppp);
+                let mut pieces = blur_pieces(&[GlassShape::Notch { rect: frame, top_r: *top_r, bottom_r: *bottom_r }], ppp);
                 let anchor=map.apply(Pos2::ZERO);
                 let edge = (anchor.x * ppp).round();
                 for p in &mut pieces {
@@ -300,23 +314,37 @@ pub fn blur_pieces(shapes: &[GlassShape], ppp: f32) -> Vec<BlurPiece> {
                 }
                 out.extend(pieces);
             }
-            GlassShape::Notch { rect, flare, flare_h, radius } => {
+            GlassShape::Notch { rect, top_r, bottom_r } => {
                 if rect.width() <= 0.0 || rect.height() <= 0.0 { continue; }
-                let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5).max(0.0) * ppp;
-                let fh = flare_h.min(rect.height() * 0.5).max(0.5) * ppp;
-                let (x0, x1, y0, y1) = ((rect.left() * ppp).round(), (rect.right() * ppp).round(), (rect.top() * ppp).round(), (rect.bottom() * ppp).round());
-                out.push(BlurPiece { x: x0, y: y0 - r, w: x1 - x0, h: y1 - y0 + r, radius: r });
-                let rows = fh.ceil() as i32;
+                let (tr, br) = shape::radii(*rect, *top_r, *bottom_r);
+                let (y0, y1) = ((rect.top() * ppp).round(), (rect.bottom() * ppp).round());
+                let (sx, ex) = (((rect.left() + tr) * ppp).round(), ((rect.right() - tr) * ppp).round());
+                if ex > sx && y1 > y0 {
+                    // 主体：竖边之间的整块，盖到形状的底角起点（顶边比竖边宽，主体整块都在轮廓内）。
+                    // 底角单独一块圆角矩形：圆角椭圆的宽高都是 2r，块高取 2r 再留一点余量，
+                    // 圆角椭圆才放得下（差一个 ULP 就会让合成引擎溢出块外）。
+                    let r = ((br * ppp * ARC_FIT).min((ex - sx) / 2.0 - 0.02).min((y1 - y0) / 2.0 - 0.02)).max(0.0);
+                    let h_bot = (2.0 * r + 0.04).min(y1 - y0);
+                    let main_bottom = (y1 - br * ppp).max(y0);
+                    out.push(BlurPiece { x: sx, y: y0, w: ex - sx, h: (main_bottom - y0).max(0.0), radius: 0.0 });
+                    out.push(BlurPiece { x: sx, y: y1 - h_bot, w: ex - sx, h: h_bot, radius: r });
+                }
+                // 顶角：从最外点向内收，左右各一片，曲线公式与 shape::sections 完全一致。
+                let rows = (tr * ppp).ceil() as i32;
+                let wing = |row: i32| {
+                    if tr <= 0.0 { return 0.0; }
+                    let t = (((row as f32 + 0.5) / ppp) / tr).clamp(0.0, 1.0).sqrt();
+                    ((tr - tr * (2.0 * t - t * t)) * ppp).round()
+                };
                 let mut i = 0;
                 while i < rows {
-                    let wing = |row: i32| (flare * ppp * (1.0 - ((row as f32 + 0.5) / fh).min(1.0)).powf(2.4)).round();
                     let w = wing(i);
                     if w < 1.0 { break; }
                     let mut h = 1;
                     while i + h < rows && wing(i + h) == w { h += 1; }
                     let y = y0 + i as f32;
-                    out.push(BlurPiece { x: x0 - w, y, w, h: h as f32, radius: 0.0 });
-                    out.push(BlurPiece { x: x1, y, w, h: h as f32, radius: 0.0 });
+                    out.push(BlurPiece { x: sx - w, y, w, h: h as f32, radius: 0.0 });
+                    out.push(BlurPiece { x: ex, y, w, h: h as f32, radius: 0.0 });
                     i += h;
                 }
             }
@@ -358,7 +386,7 @@ mod blur_piece_tests {
     fn blur_follows_the_island_outline_not_its_bounding_box() {
         for ppp in [1.0, 1.25, 1.5, 2.0] {
             let rect = Rect::from_min_size(Pos2::new(110.0, 0.0), Vec2::new(419.0, 140.0));
-            let shape = GlassShape::Notch { rect, flare: 17.6, flare_h: 16.0, radius: 33.0 };
+            let shape = GlassShape::Notch { rect, top_r: RAD_TOP_OPEN, bottom_r: RAD_BOTTOM_OPEN };
             let pieces = blur_pieces(std::slice::from_ref(&shape), ppp);
             let outline = shape.outline();
             // 轮廓内部的点都被模糊覆盖，外部（含底部圆角外、肩部外）都不覆盖；边缘留 1.5 像素容差。
@@ -392,7 +420,7 @@ mod blur_piece_tests {
         for dock in [model::Dock::Left, model::Dock::Right, model::Dock::Bottom] {
             for ppp in [1.0, 1.5] {
                 let x = if dock == model::Dock::Left { 0.0 } else { 81.0 };
-                let shape = GlassShape::Docked { rect: Rect::from_min_size(Pos2::new(x, 200.0), Vec2::new(419.0, 140.0)), dock, flare: 17.6, flare_h: 16.0, radius: 33.0 };
+                let shape = GlassShape::Docked { rect: Rect::from_min_size(Pos2::new(x, 200.0), Vec2::new(419.0, 140.0)), dock, top_r: RAD_TOP_OPEN, bottom_r: RAD_BOTTOM_OPEN };
                 let pieces = blur_pieces(std::slice::from_ref(&shape), ppp);
                 let outline = shape.outline();
                 let inside = |x: f32, y: f32| {
@@ -442,10 +470,10 @@ mod blur_piece_tests {
     fn rounded_rectangles_and_empty_shapes() {
         let pieces = blur_pieces(&[GlassShape::Round(Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(100.0, 40.0)), 10.0)], 1.5);
         assert_eq!(pieces, vec![BlurPiece { x: 15.0, y: 30.0, w: 150.0, h: 60.0, radius: 15.0 }]);
-        assert!(blur_pieces(&[GlassShape::Notch { rect: Rect::NOTHING, flare: 5.0, flare_h: 8.0, radius: 12.0 }], 1.0).is_empty());
-        // 极简细条：没有肩部，只有一块
-        let tiny = blur_pieces(&[GlassShape::Notch { rect: Rect::from_min_size(Pos2::new(298.0, 0.0), Vec2::new(44.0, 4.5)), flare: 0.0, flare_h: 8.0, radius: 2.25 }], 1.25);
-        assert_eq!(tiny.len(), 1);
+        assert!(blur_pieces(&[GlassShape::Notch { rect: Rect::NOTHING, top_r: 5.0, bottom_r: 12.0 }], 1.0).is_empty());
+        // 极简细条：顶角没有内收，主体与底角各一块
+        let tiny = blur_pieces(&[GlassShape::Notch { rect: Rect::from_min_size(Pos2::new(298.0, 0.0), Vec2::new(44.0, 4.5)), top_r: 0.0, bottom_r: 2.25 }], 1.25);
+        assert_eq!(tiny.len(), 2, "{tiny:?}");
     }
 }
 
@@ -2574,11 +2602,10 @@ impl App {
         let body=notice_shape.map_or(body,|notice|body.union(notice));
         let minimal_strip = self.effective_minimal() && !self.island_lyrics_active() && self.notice.is_none() && self.notification_bell().is_none();
         let minimal_pill = minimal_strip && pc < 0.02;
-        let flare = if minimal_pill || pill { 0.0 } else { lerp(5.0, FLARE, pc) };
-        let k = (w / PW).clamp(0.3, 1.1);
+        // 刘海轮廓的上下不对称圆角：顶角内收、底角外扩，半径在收起与展开之间插值。
         let thickness = if side { crate::side_dock::SIDE_BAR_W } else { BAR_H };
-        let radius = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0, pc)) } else { lerp(12.5, RAD * k.min(1.0), pc) };
-        let flare_h = lerp(8.0, FLARE_H, pc);
+        let top_r = if minimal_pill || pill { 0.0 } else { lerp(RAD_TOP, RAD_TOP_OPEN, pc) };
+        let bottom_r = if minimal_pill { BAR_H_MIN / 2.0 } else if pill { (w.min(h) * 0.5).min(lerp(thickness * 0.5, 26.0, pc)) } else { lerp(RAD_BOTTOM, RAD_BOTTOM_OPEN, pc) };
         let thick = glass::thickness(PH);
         let glass_skin = self.effective_skin().is_glass() && !self.glassy();
         let layer = painter.layer_id();
@@ -2590,10 +2617,10 @@ impl App {
         #[cfg(all(windows, feature = "sdk-material"))]
         let skin_shadow = self.material_appearance.shadow.unwrap_or(skin_shadow);
         let shadow_k = glass::shadow_alpha(0.0, thick) / 0.12 * skin_shadow;
-        let island_shadow=|r:Rect,flare:f32,flare_h:f32,radius:f32,strength:f32| if pill {pill_shadow(&painter,r,radius,strength)} else if dock!=model::Dock::Top {shape::shadow_docked(&painter,r,dock,flare,flare_h,radius,strength)} else {shape::shadow(&painter,r,flare,flare_h,radius,strength)};
+        let island_shadow=|r:Rect,top_r:f32,bottom_r:f32,strength:f32| if pill {pill_shadow(&painter,r,bottom_r,strength)} else if dock!=model::Dock::Top {shape::shadow_docked(&painter,r,dock,top_r,bottom_r,strength)} else {shape::shadow(&painter,r,top_r,bottom_r,strength)};
         // 拿起时投影加深，像被从屏幕边缘提起来。
         let lifted = self.drag_lift.pos.clamp(0.0, 1.2);
-        island_shadow(body, flare, flare_h, radius, (smoothstep(0.1, 0.9, pc) + lifted * 0.9) * shadow_k);
+        island_shadow(body, top_r, bottom_r, (smoothstep(0.1, 0.9, pc) + lifted * 0.9) * shadow_k);
         if let Some(r)=outside_badge{
             let appear=self.messenger_appear();
             painter.rect_filled(r,r.width()/2.0,paint::alpha(self.island_overlay_fill(),appear));
@@ -2614,11 +2641,11 @@ impl App {
             if !self.open || self.page!=0 || self.media.title.is_empty(){self.fluid.set_seek(None,0.0);}
             self.fluid.advance(env.t,dt);
         }
-        if !self.glassy() { self.paint_body(&painter, body, flare, flare_h, radius, feather); }
+        if !self.glassy() { self.paint_body(&painter, body, top_r, bottom_r, feather); }
         #[cfg(all(windows, feature = "sdk-material"))]
         let material_layer = env.material_active.then(|| {
-            let radius=if pill {radius.min(body.width().min(body.height())*0.5)} else {radius};
-            let notch=(!pill).then_some((flare,flare_h));
+            let radius=if pill {bottom_r.min(body.width().min(body.height())*0.5)} else {bottom_r};
+            let notch=(!pill).then_some((top_r,bottom_r));
             let fallback = if self.glassy() {
                 egui::Shape::Rect(egui::epaint::RectShape::new(
                     body, radius, self.material_glass_fill(225),
@@ -2627,7 +2654,7 @@ impl App {
             } else { egui::Shape::Noop };
             crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback)
         });
-        if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
+        if lifted > 0.01 {self.paint_lift_halo(&painter, body, top_r, bottom_r, lifted.min(1.0));}
         let arrival=1.0-smoothstep(0.0,0.12,(self.t-self.crossed_at) as f32);
         if self.seam_guide>0.01 || arrival>0.0 {
             let (center,along)=match dock {
@@ -2640,7 +2667,7 @@ impl App {
             let length=lerp(6.0,20.0,strength)*(1.0-0.45*arrival);
             painter.line_segment([center-along*length,center+along*length],egui::Stroke::new(2.5,Color32::from_white_alpha((210.0*strength) as u8)));
         }
-        let center_guide=self.paint_center_rim(&painter, body, panel, flare, flare_h, radius, env.screen);
+        let center_guide=self.paint_center_rim(&painter, body, panel, top_r, bottom_r, env.screen);
         let content_from=crate::skin_paint::shape_count(&ctx,layer);
 
         // 内容只随形体「揭开」：不缩放，按面板裁剪，到 55% 才开始淡入
@@ -2719,7 +2746,7 @@ impl App {
         if let Some(rect)=notice_details {
             let radius=if self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()){14.0}else{10.0};
             let from=crate::skin_paint::shape_count(&ctx,layer);
-            shape::shadow(&painter,rect,0.0,0.0,radius,0.5*shadow_k);
+            shape::shadow(&painter,rect,0.0,radius,0.5*shadow_k);
             painter.rect_filled(rect,radius,self.island_overlay_fill());
             if glass_skin {
                 painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,self.glass_rim()),egui::StrokeKind::Inside);
@@ -2772,20 +2799,20 @@ impl App {
         // ---------- 输出 ----------
         let rel = |r: Rect| r.translate(-win.min.to_vec2());
         let mut region = if side {
-            // 侧边：面板从边缘滑出，区域包含肩部（沿边缘上下）与外侧阴影，并一直延伸到屏幕边缘。
+            // 侧边：面板从边缘滑出，区域包含沿边缘展开的部分与外侧阴影，并一直延伸到屏幕边缘。
             let r=if p > 0.02 || self.open {
-                let height=self.expanded_height().max(self.h.pos)*1.08+FLARE*2.0+24.0;
+                let height=self.expanded_height().max(self.h.pos)*1.08+SHADOW_PAD+12.0;
                 self.island_rect(win,PW+20.0,height).union(panel.expand(20.0))
             } else {
                 let (bw,bh)=self.base_size();
-                self.island_rect(win,bw*SWELL.1+14.0,bh*SWELL.0+FLARE+16.0).union(panel.expand(12.0))
+                self.island_rect(win,bw*SWELL.1+14.0,bh*SWELL.0+SHADOW_PAD+12.0).union(panel.expand(12.0))
             };
             if dock==model::Dock::Left {Rect::from_min_max(Pos2::new(win.left(),r.top()),r.max)} else {Rect::from_min_max(r.min,Pos2::new(win.right(),r.bottom()))}
         } else if p > 0.02 || self.open {
             let height=self.expanded_height().max(self.h.pos)*1.08+16.0;
             // 常驻条比展开面板宽时（比如开了综合监测），展开开头和收起末尾岛还比面板宽；
             // 窗口区域按当前岛宽取大，否则两侧会被系统按面板宽度直接切掉。
-            Rect::from_center_size(Pos2::new(cx, top + height/2.0), Vec2::new(PW.max(self.w.pos) + FLARE * 2.0 + 56.0, height))
+            Rect::from_center_size(Pos2::new(cx, top + height/2.0), Vec2::new(PW.max(self.w.pos) + 56.0, height))
         } else {
             let (bw, bh) = self.base_size();
             Rect::from_center_size(Pos2::new(cx, top + (bh * SWELL.1 + 12.0) / 2.0), Vec2::new(bw * SWELL.0 + 24.0, bh * SWELL.1 + 12.0))
@@ -2819,9 +2846,9 @@ impl App {
         });
         // 原生模糊与窗口裁剪共用岛体和浮层的绘制轮廓。
         let outlines=||{
-            let outline=|r:Rect,flare:f32,flare_h:f32,radius:f32| if pill {GlassShape::Round(rel(r),radius.min(r.height().min(r.width())*0.5))}
-                else if dock!=model::Dock::Top {GlassShape::Docked{rect:rel(r),dock,flare,flare_h,radius}} else {GlassShape::Notch{rect:rel(r),flare,flare_h,radius}};
-            let mut shapes=vec![outline(body,flare,flare_h,radius)];
+            let outline=|r:Rect,top_r:f32,bottom_r:f32| if pill {GlassShape::Round(rel(r),bottom_r.min(r.height().min(r.width())*0.5))}
+                else if dock!=model::Dock::Top {GlassShape::Docked{rect:rel(r),dock,top_r,bottom_r}} else {GlassShape::Notch{rect:rel(r),top_r,bottom_r}};
+            let mut shapes=vec![outline(body,top_r,bottom_r)];
             if let Some(r)=outside_badge{shapes.push(GlassShape::Round(rel(r),r.width()/2.0));}
             if let Some(r)=notice_details {
                 let radius=if self.hud_notice.as_ref().is_some_and(|a|a.meeting.is_some()){14.0}else{10.0};
@@ -3272,15 +3299,15 @@ impl App {
     }
 
     /// 绘制岛体（或通知胶囊）的本体：经典皮肤为纯黑；毛玻璃为着色底 + 顶部柔光 + 边缘高光。
-    fn paint_body(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,feather:f32){
+    fn paint_body(&self,painter:&egui::Painter,rect:Rect,top_r:f32,bottom_r:f32,feather:f32){
         let skin=self.effective_skin();
         if skin==model::Skin::Fluid {
             let pill=self.settings.island_shape==model::IslandShape::Pill;
             let (map,frame)=shape::EdgeMap::of(rect,if pill {model::Dock::Top}else{self.dock()});
-            let mut rows=shape::sections(frame,flare,flare_h,radius);
+            let mut rows=shape::sections(frame,top_r,bottom_r);
             if pill {
                 let mid=frame.center().y;
-                rows.retain(|row|row.0>mid && row.0>=frame.bottom()-radius);
+                rows.retain(|row|row.0>mid && row.0>=frame.bottom()-bottom_r);
                 let top=rows.iter().rev().map(|&(y,l,r)|(2.0*mid-y,l,r)).collect::<Vec<_>>();
                 rows.splice(0..0,top);
             }
@@ -3296,7 +3323,7 @@ impl App {
             return;
         }
         if self.settings.island_shape==model::IslandShape::Pill {
-            let radius=radius.min(rect.height().min(rect.width())*0.5);
+            let radius=bottom_r.min(rect.height().min(rect.width())*0.5);
             painter.rect_filled(rect,radius,self.glass_fill());
             if skin.is_glass() && rect.height()>=10.0 {
                 painter.rect_stroke(rect,radius,egui::Stroke::new(1.0_f32,self.glass_rim()),egui::StrokeKind::Inside);
@@ -3305,35 +3332,35 @@ impl App {
         }
         let dock=self.dock();
         if dock!=model::Dock::Top {
-            shape::fill_docked(painter,rect,dock,flare,flare_h,radius,self.glass_fill(),feather);
+            shape::fill_docked(painter,rect,dock,top_r,bottom_r,self.glass_fill(),feather);
             if !skin.is_glass() {return;}
             if skin==model::Skin::GlassLight {
                 let sheen=Color32::from_white_alpha(15);
-                shape::fill_gradient_docked(painter,rect,dock,flare,flare_h,radius,sheen,Color32::TRANSPARENT,(rect.width()*0.6).min(64.0),feather);
+                shape::fill_gradient_docked(painter,rect,dock,top_r,bottom_r,sheen,Color32::TRANSPARENT,(rect.width()*0.6).min(64.0),feather);
             }
             if rect.height()>=20.0 && rect.width()>=10.0 {
                 let edge=if dock==model::Dock::Bottom {Rect::from_min_max(rect.min+Vec2::splat(0.5),rect.max-Vec2::new(0.5,0.0))}
                     else if dock==model::Dock::Left {Rect::from_min_max(rect.min+Vec2::new(0.0,0.5),rect.max-Vec2::new(0.5,0.5))}
                     else {Rect::from_min_max(rect.min+Vec2::new(0.5,0.5),rect.max-Vec2::new(0.0,0.5))};
-                painter.add(egui::Shape::line(shape::outline_docked(edge,dock,flare,flare_h,(radius-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
+                painter.add(egui::Shape::line(shape::outline_docked(edge,dock,top_r,(bottom_r-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
             }
             return;
         }
-        shape::fill(painter,rect,flare,flare_h,radius,self.glass_fill(),feather);
+        shape::fill(painter,rect,top_r,bottom_r,self.glass_fill(),feather);
         if !skin.is_glass() {return;}
         // 玻璃厚度带来的上亮下暗：顶部白光在前 60% 高度（最多 64 点）内淡出；浅色玻璃更亮。
         if skin==model::Skin::GlassLight {
             let sheen=Color32::from_white_alpha(15);
-            shape::fill_gradient(painter,rect,flare,flare_h,radius,sheen,Color32::TRANSPARENT,(rect.height()*0.6).min(64.0),feather);
+            shape::fill_gradient(painter,rect,top_r,bottom_r,sheen,Color32::TRANSPARENT,(rect.height()*0.6).min(64.0),feather);
         }
         if rect.height()>=10.0 && rect.width()>=20.0 {
             let edge=Rect::from_min_max(rect.min+Vec2::new(0.5,0.0),rect.max-Vec2::new(0.5,0.5));
-            painter.add(egui::Shape::line(shape::outline(edge,flare,flare_h,(radius-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
+            painter.add(egui::Shape::line(shape::outline(edge,top_r,(bottom_r-0.5).max(0.0)),egui::Stroke::new(1.0_f32,self.glass_rim())));
         }
     }
 
     /// 拿起时沿岛体轮廓的一圈柔光：外圈宽而淡，内圈细而亮。
-    fn paint_lift_halo(&self,painter:&egui::Painter,rect:Rect,flare:f32,flare_h:f32,radius:f32,amount:f32) {
+    fn paint_lift_halo(&self,painter:&egui::Painter,rect:Rect,top_r:f32,bottom_r:f32,amount:f32) {
         if rect.width()<10.0 || rect.height()<10.0 {return;}
         let pill=self.settings.island_shape==model::IslandShape::Pill;
         let dock=self.dock();
@@ -3341,12 +3368,12 @@ impl App {
             let stroke=egui::Stroke::new(width,Color32::from_white_alpha((alpha*amount) as u8));
             let edge=rect.expand(grow);
             if pill {
-                let r=radius.min(rect.height().min(rect.width())*0.5)+grow;
+                let r=bottom_r.min(rect.height().min(rect.width())*0.5)+grow;
                 painter.rect_stroke(edge,r,stroke,egui::StrokeKind::Middle);
             } else if dock!=model::Dock::Top {
-                painter.add(egui::Shape::line(shape::outline_docked(edge,dock,flare,flare_h,radius+grow),stroke));
+                painter.add(egui::Shape::line(shape::outline_docked(edge,dock,top_r+grow,bottom_r+grow),stroke));
             } else {
-                painter.add(egui::Shape::line(shape::outline(edge,flare,flare_h,radius+grow),stroke));
+                painter.add(egui::Shape::line(shape::outline(edge,top_r+grow,bottom_r+grow),stroke));
             }
         }
     }
@@ -3476,7 +3503,7 @@ impl App {
     /// 越靠近居中，轮廓浮出越清晰的淡白描边，屏幕中轴细线与岛体中心刻度逐渐重合；
     /// 吸住瞬间描边和细线一起转为绿色、一道亮光从中心沿轮廓向两端扫开，停在中间期间绿边缓慢呼吸。
     /// 返回需要留在窗口区域内的范围。
-    fn paint_center_rim(&self,painter:&egui::Painter,body:Rect,panel:Rect,flare:f32,flare_h:f32,radius:f32,screen:Option<Rect>)->Option<Rect> {
+    fn paint_center_rim(&self,painter:&egui::Painter,body:Rect,panel:Rect,top_r:f32,bottom_r:f32,screen:Option<Rect>)->Option<Rect> {
         let sweep=((self.t-self.center_lock_at)/CENTER_SWEEP) as f32;
         let sweeping=(0.0..1.0).contains(&sweep);
         let vis=self.center_guide;
@@ -3485,9 +3512,9 @@ impl App {
         let side=dock.is_side();
         let along=if side {Vec2::Y}else{Vec2::X};
         let pill=self.settings.island_shape==model::IslandShape::Pill;
-        let outline=|grow:f32| if pill {round_rect_points(body.expand(grow),radius+grow)}
-            else if dock!=model::Dock::Top {shape::outline_docked(body.expand(grow),dock,flare,flare_h,radius+grow)}
-            else {shape::outline(body.expand(grow),flare,flare_h,radius+grow)};
+        let outline=|grow:f32| if pill {round_rect_points(body.expand(grow),bottom_r+grow)}
+            else if dock!=model::Dock::Top {shape::outline_docked(body.expand(grow),dock,top_r+grow,bottom_r+grow)}
+            else {shape::outline(body.expand(grow),top_r+grow,bottom_r+grow)};
         // 颜色即状态：接近时中性白，吸住后过渡为绿色。
         let tint=|mix:f32,alpha:f32| {
             let c=|w:f32,a:f32|(lerp(w,a,mix)) as u8;
@@ -3929,9 +3956,10 @@ impl App {
         }
         let (hover,press)=button.hover_t(&response);
         let active=button.ui.ctx().animate_bool_with_time(egui::Id::new("hold-open-active"),self.hold_open,0.12);
-        let bg=paint::mix(Color32::from_white_alpha((hover*30.0) as u8),Color32::from_rgb(35,77,65),active);
         let fg=paint::mix(paint::mix(theme::GRAY,theme::WHITE,hover),Color32::from_rgb(181,244,220),active);
-        button.circle(367.0,18.0,10.5,bg);
+        // 常开状态是「状态指示」，保留底色；悬停反馈另铺一层向外散开的光晕。
+        if active>0.004 {button.circle(367.0,18.0,10.5,paint::mix(Color32::TRANSPARENT,Color32::from_rgb(35,77,65),active));}
+        button.hover_glow(356.5,7.5,21.0,21.0,hover);
         paint::hold_pin(&button.scaled(367.0,18.0,1.0-press*0.1),367.0,18.0,active,fg);
     }
 
@@ -3951,7 +3979,7 @@ impl App {
                 }
                 paint::gear(&c.scaled(394.0,18.0,0.8*scale),394.0,18.0,theme::WHITE);
             } else {
-                c.circle(394.0,18.0,13.0,Color32::from_white_alpha((hover*24.0) as u8));
+                c.hover_glow(381.0,5.0,26.0,26.0,hover);
                 paint::gear(&c.scaled(394.0,18.0,0.8*(1.0-press*0.08)),394.0,18.0,paint::mix(theme::GRAY,theme::WHITE,hover));
             }
             if settings.clicked(){self.open_page_settings(self.page);}
@@ -4099,9 +4127,14 @@ impl App {
                     (paint::mix(accent, theme::WHITE, 0.45), paint::alpha(accent, 0.30))
                 } else {
                     (paint::mix(Color32::from_gray(174), theme::WHITE, hover),
-                        Color32::from_white_alpha((hover * 25.0) as u8))
+                        Color32::TRANSPARENT)
                 };
-                row.fill(center - 10.5, dot_y - 9.0, 21.0, 18.0, 5.0, bg);
+                // 当前页的底色是「选中」标记，必须留着实心块；其他页只给一层散开的光晕。
+                if page == self.page {
+                    row.fill(center - 10.5, dot_y - 9.0, 21.0, 18.0, 5.0, bg);
+                } else {
+                    row.hover_glow(center - 10.5, dot_y - 9.0, 21.0, 18.0, hover);
+                }
                 let icon=row.scaled(center, dot_y, 1.0 - 0.08 * press);
                 if page<PAGE_NAMES.len() {
                     paint::page_shortcut_icon(&icon, page, center, dot_y, ink);

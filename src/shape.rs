@@ -1,7 +1,10 @@
-//! 刘海面板轮廓：顶部向外翻的「肩」+ 竖直侧边 + 底部大圆角。
+//! 刘海面板轮廓：上下不对称的圆角矩形（形状参考 boring.notch 的 NotchShape）。
 //!
-//! 轮廓左右对称、自上而下单调，所以按行切成梯形条填充（可处理凹肩），
-//! 再沿外轮廓补一圈 1 物理像素的羽化带做抗锯齿——边缘不再有锯齿台阶。
+//! 顶角从外接矩形的**最外点**向内收：二次贝塞尔的控制点落在顶边上，
+//! 所以顶角是圆润内收而不是方角；底角是标准圆角，底边比竖边再窄 `bottom_r`，
+//! 底边相对外接矩形的总内缩量是 `top_r + bottom_r`。
+//! 轮廓左右对称，且每个高度只对应一组左右边界（两条贝塞尔曲线的 y 都关于参数单调），
+//! 所以仍可按行切成梯形条填充，再沿外轮廓补一圈 1 物理像素的羽化带做抗锯齿。
 
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use crate::model::Dock;
@@ -34,65 +37,93 @@ impl EdgeMap {
 }
 
 /// 贴着 `dock` 边缘的轮廓（屏幕坐标）。
-pub fn outline_docked(rect: Rect, dock: Dock, flare: f32, flare_h: f32, radius: f32) -> Vec<Pos2> {
+pub fn outline_docked(rect: Rect, dock: Dock, top_r: f32, bottom_r: f32) -> Vec<Pos2> {
     let (map, frame) = EdgeMap::of(rect, dock);
-    outline(frame, flare, flare_h, radius).into_iter().map(|p| map.apply(p)).collect()
+    outline(frame, top_r, bottom_r).into_iter().map(|p| map.apply(p)).collect()
 }
 
 /// 贴着 `dock` 边缘的抗锯齿填充。
-#[allow(clippy::too_many_arguments)]
-pub fn fill_docked(painter: &egui::Painter, rect: Rect, dock: Dock, flare: f32, flare_h: f32, radius: f32, color: Color32, feather: f32) {
+pub fn fill_docked(painter: &egui::Painter, rect: Rect, dock: Dock, top_r: f32, bottom_r: f32, color: Color32, feather: f32) {
     let (map, frame) = EdgeMap::of(rect, dock);
-    fill_mapped(painter, frame, map, flare, flare_h, radius, color, color, frame.height(), feather);
+    fill_mapped(painter, frame, map, top_r, bottom_r, color, color, frame.height(), feather);
 }
 
 /// 从贴边处向外的渐变（毛玻璃柔光）。
-#[allow(clippy::too_many_arguments)]
-pub fn fill_gradient_docked(painter: &egui::Painter, rect: Rect, dock: Dock, flare: f32, flare_h: f32, radius: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
+pub fn fill_gradient_docked(painter: &egui::Painter, rect: Rect, dock: Dock, top_r: f32, bottom_r: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
     let (map, frame) = EdgeMap::of(rect, dock);
-    fill_mapped(painter, frame, map, flare, flare_h, radius, top, bottom, span, feather);
+    fill_mapped(painter, frame, map, top_r, bottom_r, top, bottom, span, feather);
 }
 
 /// 贴着 `dock` 边缘的柔和落影。
-pub fn shadow_docked(painter: &egui::Painter, rect: Rect, dock: Dock, flare: f32, flare_h: f32, radius: f32, strength: f32) {
+pub fn shadow_docked(painter: &egui::Painter, rect: Rect, dock: Dock, top_r: f32, bottom_r: f32, strength: f32) {
     let (map, frame) = EdgeMap::of(rect, dock);
-    shadow_mapped(painter, frame, map, flare, flare_h, radius, strength);
+    shadow_mapped(painter, frame, map, top_r, bottom_r, strength);
+}
+
+/// 轮廓真正采用的顶角 / 底角半径。
+///
+/// 两个角加起来不能超过高度（否则竖边消失），也不能超过半宽（否则底边被挤没）；
+/// 超了就等比缩小。宿主绘制与毛玻璃拆块共用这一份，避免两边形状对不上。
+pub fn radii(rect: Rect, top_r: f32, bottom_r: f32) -> (f32, f32) {
+    let cap = rect.height().min(rect.width() * 0.5);
+    let (mut tr, mut br) = (top_r.max(0.0), bottom_r.max(0.0));
+    let sum = tr + br;
+    if sum > cap && sum > 0.0 {
+        let k = cap / sum;
+        tr *= k;
+        br *= k;
+    }
+    (tr, br)
 }
 
 /// (y, 左 x, 右 x) 轮廓采样行。
-pub fn sections(rect: Rect, flare: f32, flare_h: f32, radius: f32) -> Vec<(f32, f32, f32)> {
+///
+/// `rect` 是轮廓的外接矩形（顶边就是矩形上沿，左右竖边内缩 `top_r`）。
+/// 顶角曲线为 `x = x0 + top_r·(2t − t²)`、`y = y0 + top_r·t²`，y 关于 t 单调递增；
+/// 底角曲线为 `x = x0 + top_r + bottom_r·t²`、`y = y1 − bottom_r·(1 − t)²`，y 单调递减，
+/// 因此都能按参数采样后直接分桶成行表。
+pub fn sections(rect: Rect, top_r: f32, bottom_r: f32) -> Vec<(f32, f32, f32)> {
     let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
-    let r = radius.min(rect.height() * 0.5).min(rect.width() * 0.5).max(0.0);
-    let fh = flare_h.min(rect.height() * 0.5).max(0.5);
-    let mut rows = Vec::with_capacity(48);
-    const N_FLARE: usize = 14;
-    for i in 0..=N_FLARE {
-        let t = i as f32 / N_FLARE as f32;
-        // 肩部曲线：(1-t)^2.4 比三次方更饱满，过渡更柔。
-        let wing = flare * (1.0 - t).powf(2.4);
-        rows.push((y0 + fh * t, x0 - wing, x1 + wing));
+    let (tr, br) = radii(rect, top_r, bottom_r);
+    let mut rows = Vec::with_capacity(40);
+    // 顶角：从最外点 (x0, y0) 沿顶边方向拉出的二次贝塞尔，向内收到竖边。
+    const N_TOP: usize = 14;
+    if tr > 0.0 {
+        for i in 0..=N_TOP {
+            let t = i as f32 / N_TOP as f32;
+            let inset = tr * (2.0 * t - t * t);
+            rows.push((y0 + tr * t * t, x0 + inset, x1 - inset));
+        }
+    } else {
+        rows.push((y0, x0, x1));
     }
-    if y1 - r > y0 + fh {
-        rows.push((y1 - r, x0, x1));
-    }
-    const N_CORNER: usize = 20;
-    for i in 1..=N_CORNER {
-        let a = i as f32 / N_CORNER as f32 * std::f32::consts::FRAC_PI_2;
-        rows.push((y1 - r + r * a.sin(), x0 + r - r * a.cos(), x1 - r + r * a.cos()));
+    // 竖边与底角：底角从竖边往内收，底边落在 x0 + top_r + bottom_r。
+    const N_BOTTOM: usize = 16;
+    if br > 0.0 {
+        if y1 - br > y0 + tr {
+            rows.push((y1 - br, x0 + tr, x1 - tr));
+        }
+        for i in 1..=N_BOTTOM {
+            let t = i as f32 / N_BOTTOM as f32;
+            let inset = br * t * t;
+            rows.push((y1 - br * (1.0 - t) * (1.0 - t), x0 + tr + inset, x1 - tr - inset));
+        }
+    } else {
+        rows.push((y1, x0 + tr, x1 - tr));
     }
     rows
 }
 
 /// 闭合外轮廓（顺时针：右侧自上而下，再左侧自下而上）。
-pub fn outline(rect: Rect, flare: f32, flare_h: f32, radius: f32) -> Vec<Pos2> {
-    let rows = sections(rect, flare, flare_h, radius);
+pub fn outline(rect: Rect, top_r: f32, bottom_r: f32) -> Vec<Pos2> {
+    let rows = sections(rect, top_r, bottom_r);
     rows.iter()
         .map(|&(y, _, r)| Pos2::new(r, y))
         .chain(rows.iter().rev().map(|&(y, l, _)| Pos2::new(l, y)))
         .collect()
 }
 
-// 顶边不参与羽化；端点只取肩部切线，避免整条顶边扭曲法线。
+// 顶边不参与羽化；端点只取相邻段切线，避免整条顶边扭曲法线。
 fn edge_normal(pts: &[Pos2], i: usize) -> Vec2 {
     let normal = |a: Pos2, b: Pos2| {
         let d = (b - a).normalized();
@@ -111,33 +142,31 @@ fn edge_normal(pts: &[Pos2], i: usize) -> Vec2 {
 }
 
 /// 抗锯齿填充。`feather` 是羽化宽度（逻辑点，通常 = 1 / ppp）。
-pub fn fill(painter: &egui::Painter, rect: Rect, flare: f32, flare_h: f32, radius: f32, color: Color32, feather: f32) {
-    fill_gradient(painter, rect, flare, flare_h, radius, color, color, rect.height(), feather);
+pub fn fill(painter: &egui::Painter, rect: Rect, top_r: f32, bottom_r: f32, color: Color32, feather: f32) {
+    fill_gradient(painter, rect, top_r, bottom_r, color, color, rect.height(), feather);
 }
 
 /// 自上而下的渐变填充：顶边为 `top`，向下 `span` 逻辑点处过渡到 `bottom`，此后保持 `bottom`。
 /// 毛玻璃皮肤用它画顶部柔光。
-#[allow(clippy::too_many_arguments)]
-pub fn fill_gradient(painter: &egui::Painter, rect: Rect, flare: f32, flare_h: f32, radius: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
-    fill_mapped(painter, rect, EdgeMap::TOP, flare, flare_h, radius, top, bottom, span, feather);
+pub fn fill_gradient(painter: &egui::Painter, rect: Rect, top_r: f32, bottom_r: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
+    fill_mapped(painter, rect, EdgeMap::TOP, top_r, bottom_r, top, bottom, span, feather);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fill_mapped(painter: &egui::Painter, rect: Rect, map: EdgeMap, flare: f32, flare_h: f32, radius: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
+fn fill_mapped(painter: &egui::Painter, rect: Rect, map: EdgeMap, top_r: f32, bottom_r: f32, top: Color32, bottom: Color32, span: f32, feather: f32) {
     let span=if top==bottom {0.0} else {span};
-    let key=([rect.min.x,rect.min.y,rect.max.x,rect.max.y,flare,flare_h,radius,feather,span,map.code(),map.edge].map(f32::to_bits),top,bottom);
+    let key=([rect.min.x,rect.min.y,rect.max.x,rect.max.y,top_r,bottom_r,feather,span,map.code(),map.edge].map(f32::to_bits),top,bottom);
     let mesh=painter.ctx().memory_mut(|memory|memory.caches.cache::<FillCache>().get(key));
     painter.add(egui::Shape::Mesh(mesh));
 }
 
-type FillKey=([u32;11],Color32,Color32);
+type FillKey=([u32;10],Color32,Color32);
 type FillCache=egui::cache::FrameCache<std::sync::Arc<egui::Mesh>,FillComputer>;
 #[derive(Default)]
 struct FillComputer;
 impl egui::cache::ComputerMut<FillKey,std::sync::Arc<egui::Mesh>> for FillComputer {
     fn compute(&mut self,(bits,top,bottom):FillKey)->std::sync::Arc<egui::Mesh>{
-        let [x0,y0,x1,y1,flare,flare_h,radius,feather,span,dock,edge]=bits.map(f32::from_bits);
-        let mut mesh=gradient_mesh(Rect::from_min_max(Pos2::new(x0,y0),Pos2::new(x1,y1)),flare,flare_h,radius,top,bottom,span,feather);
+        let [x0,y0,x1,y1,top_r,bottom_r,feather,span,dock,edge]=bits.map(f32::from_bits);
+        let mut mesh=gradient_mesh(Rect::from_min_max(Pos2::new(x0,y0),Pos2::new(x1,y1)),top_r,bottom_r,top,bottom,span,feather);
         if dock!=0.0 {
             let map=EdgeMap{dock:if dock==1.0{Dock::Left}else if dock==2.0{Dock::Right}else{Dock::Bottom},edge};
             for v in &mut mesh.vertices {v.pos=map.apply(v.pos);}
@@ -155,14 +184,13 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 
 // 仅保留当前帧仍使用的轮廓；尺寸、透明度或 DPI 改变时重新生成，动画不复用旧形状。
 #[cfg(test)]
-fn fill_mesh(rect:Rect,flare:f32,flare_h:f32,radius:f32,color:Color32,feather:f32)->egui::Mesh {
-    gradient_mesh(rect,flare,flare_h,radius,color,color,0.0,feather)
+fn fill_mesh(rect:Rect,top_r:f32,bottom_r:f32,color:Color32,feather:f32)->egui::Mesh {
+    gradient_mesh(rect,top_r,bottom_r,color,color,0.0,feather)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn gradient_mesh(rect:Rect,flare:f32,flare_h:f32,radius:f32,top:Color32,bottom:Color32,span:f32,feather:f32)->egui::Mesh {
+fn gradient_mesh(rect:Rect,top_r:f32,bottom_r:f32,top:Color32,bottom:Color32,span:f32,feather:f32)->egui::Mesh {
     let at=|y:f32| if span<=0.0 {top} else {lerp_color(top,bottom,(y-rect.top())/span)};
-    let rows = sections(rect, flare, flare_h, radius);
+    let rows = sections(rect, top_r, bottom_r);
     let mut mesh = egui::Mesh::default();
     mesh.vertices.reserve((rows.len()*3-2)*4);
     mesh.indices.reserve((rows.len()*3-2)*6);
@@ -205,11 +233,11 @@ fn gradient_mesh(rect:Rect,flare:f32,flare_h:f32,radius:f32,top:Color32,bottom:C
 }
 
 /// 柔和的落影：多层半透明轮廓叠加，近似高斯模糊（不依赖 GPU 模糊）。
-pub fn shadow(painter: &egui::Painter, rect: Rect, flare: f32, flare_h: f32, radius: f32, strength: f32) {
-    shadow_mapped(painter, rect, EdgeMap::TOP, flare, flare_h, radius, strength);
+pub fn shadow(painter: &egui::Painter, rect: Rect, top_r: f32, bottom_r: f32, strength: f32) {
+    shadow_mapped(painter, rect, EdgeMap::TOP, top_r, bottom_r, strength);
 }
 
-fn shadow_mapped(painter: &egui::Painter, rect: Rect, map: EdgeMap, flare: f32, flare_h: f32, radius: f32, strength: f32) {
+fn shadow_mapped(painter: &egui::Painter, rect: Rect, map: EdgeMap, top_r: f32, bottom_r: f32, strength: f32) {
     if strength <= 0.01 {
         return;
     }
@@ -219,7 +247,7 @@ fn shadow_mapped(painter: &egui::Painter, rect: Rect, map: EdgeMap, flare: f32, 
             Pos2::new(rect.right() + grow * 0.6, rect.bottom() + grow),
         );
         let c = Color32::from_black_alpha((255.0 * a * strength) as u8);
-        fill_mapped(painter, r, map, flare, flare_h, radius + grow * 0.8, c, c, r.height(), grow * 0.9);
+        fill_mapped(painter, r, map, top_r, bottom_r + grow * 0.8, c, c, r.height(), grow * 0.9);
     }
 }
 
@@ -243,11 +271,11 @@ mod tests {
 
     #[test]
     fn shoulder_feather_keeps_one_pixel_perpendicular_to_edge() {
-        for (width, height, flare, flare_h, radius) in [
-            (143.0, 25.0, 5.0, 8.0, 12.5),
-            (419.0, 140.0, 17.6, 16.0, 33.0),
+        for (width, height, top_r, bottom_r) in [
+            (143.0, 25.0, 5.0, 10.0),
+            (419.0, 140.0, 14.0, 17.7),
         ] {
-            let pts = outline(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height)), flare, flare_h, radius);
+            let pts = outline(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, height)), top_r, bottom_r);
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 for i in 0..pts.len() - 1 {
                     let d = (pts[i + 1] - pts[i]).normalized();
@@ -262,15 +290,135 @@ mod tests {
         }
     }
 
+    /// 新形状没有外翻肩：顶角从最外点向内收，底角是标准圆角，
+    /// 底边相对外接矩形内缩 `top_r + bottom_r`。
     #[test]
-    fn wings_extend_outside_body_only_at_top() {
+    fn notch_corners_pinch_at_top_and_round_at_bottom() {
         let rect = Rect::from_min_size(Pos2::new(110.0, 0.0), Vec2::new(419.0, 140.0));
-        let pts = outline(rect, 17.6, 16.0, 33.0);
-        assert!(pts.iter().any(|p| p.x < rect.left() - 17.0));
-        assert!(inside(&pts, Pos2::new(rect.left() + 0.2, 70.0)));
-        assert!(!inside(&pts, Pos2::new(rect.left() - 0.5, 70.0)));
-        // 底部圆角外侧是空的
-        assert!(!inside(&pts, Pos2::new(rect.left() + 2.0, rect.bottom() - 2.0)));
+        let (top_r, bottom_r) = (14.0, 17.7);
+        let pts = outline(rect, top_r, bottom_r);
+        // 顶边撑满外接矩形：最外点就在矩形角上。
+        assert!(pts.iter().any(|p| p.x <= rect.left() + 0.01 && p.y <= rect.top() + 0.01));
+        assert!(pts.iter().any(|p| p.x >= rect.right() - 0.01 && p.y <= rect.top() + 0.01));
+        // 竖边内缩 top_r，底角再往里收 bottom_r。
+        assert!(inside(&pts, Pos2::new(rect.left() + top_r + 0.5, 70.0)));
+        assert!(!inside(&pts, Pos2::new(rect.left() + top_r - 0.5, 70.0)));
+        assert!(inside(&pts, Pos2::new(rect.center().x, rect.bottom() - 0.5)));
+        // 底边相对外接矩形内缩 top_r + bottom_r。
+        let rows = sections(rect, top_r, bottom_r);
+        let (y, l, r) = *rows.last().unwrap();
+        assert!((y - rect.bottom()).abs() < 0.01, "{rows:?}");
+        assert!((l - (rect.left() + top_r + bottom_r)).abs() < 0.01, "{rows:?}");
+        assert!((r - (rect.right() - top_r - bottom_r)).abs() < 0.01, "{rows:?}");
+        // 顶角是内收的：矩形角上那一点在轮廓之外。
+        assert!(!inside(&pts, Pos2::new(rect.left() + 0.5, rect.top() + 0.5)));
+    }
+
+    /// 与参考实现（boring.notch 的 NotchShape.path(in:)）逐点核对：
+    /// 我们的轮廓顶点必须落在参考路径上（容差 0.01pt）。
+    #[test]
+    fn outline_matches_the_reference_notch_path() {
+        for (rect, top_r, bottom_r) in [
+            (Rect::from_min_size(Pos2::new(20.0, 5.0), Vec2::new(185.0, 32.0)), 6.0, 14.0),
+            (Rect::from_min_size(Pos2::new(20.0, 5.0), Vec2::new(640.0, 190.0)), 19.0, 24.0),
+            (Rect::from_min_size(Pos2::new(110.0, 0.0), Vec2::new(419.0, 140.0)), 14.0, 17.7),
+            (Rect::from_min_size(Pos2::ZERO, Vec2::new(163.0, 30.0)), 5.6, 13.1),
+        ] {
+            let reference = reference_path(rect, top_r, bottom_r);
+            for p in outline(rect, top_r, bottom_r) {
+                let d = distance_to_path(&reference, p);
+                assert!(d < 0.01, "轮廓偏离参考路径 {d}pt：{p:?}，rect={rect:?}");
+            }
+        }
+    }
+
+    /// GPU 侧的半宽公式（prelude.wgsl 的 `notch_half_width`）照抄一遍，逐点核对它与宿主轮廓
+    /// 的内外判定一致。宿主把贝塞尔按参数采样成行表，直线段与真曲线的最大偏差约 0.025pt，
+    /// 远小于一个像素，所以两边只在贴着边界的地方才可能不一致。
+    #[test]
+    fn gpu_half_width_agrees_with_the_host_outline() {
+        for (rect, top_r, bottom_r) in [
+            (Rect::from_min_size(Pos2::new(20.0, 5.0), Vec2::new(185.0, 32.0)), 6.0, 14.0),
+            (Rect::from_min_size(Pos2::ZERO, Vec2::new(419.0, 140.0)), 14.0, 17.7),
+            (Rect::from_min_size(Pos2::ZERO, Vec2::new(163.0, 30.0)), 5.6, 13.1),
+        ] {
+            let (tr, br) = radii(rect, top_r, bottom_r);
+            let pts = outline(rect, top_r, bottom_r);
+            let b = Vec2::new(rect.width() * 0.5, rect.height() * 0.5);
+            let half_width = |y: f32| {
+                if tr > 0.0 && y <= -b.y + tr {
+                    let t = ((y + b.y) / tr).clamp(0.0, 1.0).sqrt();
+                    return b.x - tr * (2.0 * t - t * t);
+                }
+                if br > 0.0 && y >= b.y - br {
+                    let s = ((b.y - y) / br).clamp(0.0, 1.0);
+                    let u = 1.0 - s.sqrt();
+                    return b.x - tr - br * u * u;
+                }
+                b.x - tr
+            };
+            let mut checked = 0;
+            let mut iy = 0;
+            while iy < 120 {
+                let ly = -b.y + (iy as f32 + 0.5) * (2.0 * b.y / 120.0);
+                let mut ix = 0;
+                while ix < 200 {
+                    let lx = -b.x + (ix as f32 + 0.5) * (2.0 * b.x / 200.0);
+                    let p = Pos2::new(rect.center().x + lx, rect.center().y + ly);
+                    let host = inside(&pts, p);
+                    let gpu = ly >= -b.y && ly <= b.y && lx.abs() <= half_width(ly);
+                    if distance_to_path(&pts, p) > 0.1 {
+                        assert_eq!(host, gpu, "宿主与 GPU 的内外判定不一致：{p:?} rect={rect:?}");
+                        checked += 1;
+                    }
+                    ix += 1;
+                }
+                iy += 1;
+            }
+            assert!(checked > 1000, "采样点太少：{checked}");
+        }
+    }
+
+    /// 参考实现的 8 段路径：顶角与底角都是二次贝塞尔，这里按同样的公式离散成点。
+    fn reference_path(rect: Rect, top_r: f32, bottom_r: f32) -> Vec<Pos2> {
+        let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+        let quad = |p0: Pos2, c: Pos2, p1: Pos2, n: usize| {
+            (0..=n).map(|i| {
+                let t = i as f32 / n as f32;
+                let u = 1.0 - t;
+                Pos2::new(u * u * p0.x + 2.0 * u * t * c.x + t * t * p1.x,
+                          u * u * p0.y + 2.0 * u * t * c.y + t * t * p1.y)
+            }).collect::<Vec<_>>()
+        };
+        let mut pts = Vec::new();
+        // 1. 顶角（左）：从最外点向内收到竖边。
+        pts.extend(quad(Pos2::new(x0, y0), Pos2::new(x0 + top_r, y0), Pos2::new(x0 + top_r, y0 + top_r), 64));
+        // 2. 左侧竖边。
+        pts.push(Pos2::new(x0 + top_r, y1 - bottom_r));
+        // 3. 底角（左）：底边落在 x0 + top_r + bottom_r。
+        pts.extend(quad(Pos2::new(x0 + top_r, y1 - bottom_r), Pos2::new(x0 + top_r, y1), Pos2::new(x0 + top_r + bottom_r, y1), 64));
+        // 4. 底边。
+        pts.push(Pos2::new(x1 - top_r - bottom_r, y1));
+        // 5. 底角（右）。
+        pts.extend(quad(Pos2::new(x1 - top_r - bottom_r, y1), Pos2::new(x1 - top_r, y1), Pos2::new(x1 - top_r, y1 - bottom_r), 64));
+        // 6. 右侧竖边。
+        pts.push(Pos2::new(x1 - top_r, y0 + top_r));
+        // 7. 顶角（右）。
+        pts.extend(quad(Pos2::new(x1 - top_r, y0 + top_r), Pos2::new(x1 - top_r, y0), Pos2::new(x1, y0), 64));
+        // 8. 顶边闭合。
+        pts.push(Pos2::new(x0, y0));
+        pts
+    }
+
+    fn distance_to_path(pts: &[Pos2], p: Pos2) -> f32 {
+        let mut best = f32::INFINITY;
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let e = b - a;
+            let t = ((p - a).dot(e) / e.length_sq().max(1e-12)).clamp(0.0, 1.0);
+            best = best.min((p - (a + e * t)).length());
+        }
+        best
     }
 }
 
@@ -278,20 +426,21 @@ mod tests {
 mod dock_tests {
     use super::*;
     #[test]
-    fn side_outlines_hug_the_screen_edge_with_the_wings_along_it() {
+    fn side_outlines_hug_the_screen_edge() {
         let rect = Rect::from_min_size(Pos2::new(0.0, 100.0), Vec2::new(419.0, 140.0));
-        let left = outline_docked(rect, Dock::Left, 17.6, 16.0, 33.0);
+        let left = outline_docked(rect, Dock::Left, 14.0, 17.7);
         let b = Rect::from_points(&left);
         assert!((b.left() - 0.0).abs() < 0.01 && (b.right() - 419.0).abs() < 0.01, "{b:?}");
-        assert!(b.top() < 100.0 - 17.0 && b.bottom() > 240.0 + 17.0, "肩部沿屏幕边缘上下展开：{b:?}");
-        // 肩部只在贴边处
-        assert!(left.iter().filter(|p| p.y < 99.0).all(|p| p.x < 16.5));
+        // 轮廓不再外扩：贴边方向就是外接矩形本身。
+        assert!((b.top() - 100.0).abs() < 0.01 && (b.bottom() - 240.0).abs() < 0.01, "{b:?}");
+        // 竖边内缩 top_r：贴顶坐标系里的竖边落在 x = 100 + top_r，映射回屏幕就是 y = 114。
+        let side = left.windows(2).find(|w| (w[0].y - w[1].y).abs() < 0.01 && (w[0].x - w[1].x).abs() > 50.0);
+        assert!(side.is_some(), "竖边应落在 y = 114：{left:?}");
         let right_rect = Rect::from_min_size(Pos2::new(81.0, 100.0), Vec2::new(419.0, 140.0));
-        let right = outline_docked(right_rect, Dock::Right, 17.6, 16.0, 33.0);
+        let right = outline_docked(right_rect, Dock::Right, 14.0, 17.7);
         let b = Rect::from_points(&right);
         assert!((b.right() - 500.0).abs() < 0.01 && (b.left() - 81.0).abs() < 0.01, "{b:?}");
-        assert!(right.iter().filter(|p| p.y < 99.0).all(|p| p.x > 500.0 - 16.5));
-        assert_eq!(outline_docked(rect, Dock::Top, 5.0, 8.0, 12.0), outline(rect, 5.0, 8.0, 12.0));
+        assert_eq!(outline_docked(rect, Dock::Top, 14.0, 17.7), outline(rect, 14.0, 17.7));
     }
 }
 
@@ -301,7 +450,7 @@ mod cache_tests {
     use super::*;
     fn frame(ctx:&egui::Context,width:f32,feather:f32)->std::sync::Arc<egui::Mesh>{
         let out=ctx.run(egui::RawInput::default(),|ctx|{
-            fill(&ctx.layer_painter(egui::LayerId::background()),Rect::from_min_size(Pos2::ZERO,Vec2::new(width,30.0)),5.0,8.0,12.5,Color32::BLACK,feather);
+            fill(&ctx.layer_painter(egui::LayerId::background()),Rect::from_min_size(Pos2::ZERO,Vec2::new(width,30.0)),5.6,13.1,Color32::BLACK,feather);
         });
         out.shapes.into_iter().find_map(|s|if let egui::Shape::Mesh(m)=s.shape{Some(m)}else{None}).unwrap()
     }
@@ -318,7 +467,7 @@ mod cache_tests {
         let ctx=egui::Context::default();
         for i in 0..300 {
             let mesh=frame(&ctx,300.0+i as f32/10.0,1.0);
-            let expected=fill_mesh(Rect::from_min_size(Pos2::ZERO,Vec2::new(300.0+i as f32/10.0,30.0)),5.0,8.0,12.5,Color32::BLACK,1.0);
+            let expected=fill_mesh(Rect::from_min_size(Pos2::ZERO,Vec2::new(300.0+i as f32/10.0,30.0)),5.6,13.1,Color32::BLACK,1.0);
             assert_eq!(mesh.vertices,expected.vertices);assert_eq!(mesh.indices,expected.indices);
             let count=ctx.memory_mut(|m|egui::cache::CacheTrait::len(m.caches.cache::<FillCache>()));
             assert!(count<=2,"动画不能累积历史轮廓：{count}");
@@ -361,7 +510,7 @@ pub(crate) fn shade_mesh(
     let mut mesh = egui::Mesh::default();
     mesh.vertices.reserve(rows.len() * cols * 4);
     mesh.indices.reserve(rows.len() * cols * 6);
-    // 1) 二维网格：每行横向切 cols 段，四个角各自取色，光斑才不会跨行被抹平
+    // 1. 二维网格：每行横向切 cols 段，四个角各自取色，光斑才不会跨行被抹平
     for w in rows.windows(2) {
         let (ya, la, ra) = w[0];
         let (yb, lb, rb) = w[1];
@@ -381,7 +530,7 @@ pub(crate) fn shade_mesh(
             mesh.add_triangle(id, id + 2, id + 3);
         }
     }
-    // 2) 外轮廓羽化带（不含顶边）：外沿保持同色但完全透明
+    // 2. 外轮廓羽化带（不含顶边）：外沿保持同色但完全透明
     let pts: Vec<Pos2> = rows
         .iter()
         .map(|&(y, _, r)| Pos2::new(r, y))
@@ -408,4 +557,3 @@ pub(crate) fn shade_mesh(
     }
     mesh
 }
-

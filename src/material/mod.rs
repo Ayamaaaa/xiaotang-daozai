@@ -116,6 +116,7 @@ pub(crate) struct Layer {
     capture: Rect,
     radius: f32,
     expansion: f32,
+    /// 刘海轮廓的顶角 / 底角半径（逻辑点）；`None` 表示不是刘海形状。
     notch: Option<(f32, f32)>,
     dock: Dock,
     artwork: Option<(egui::TextureId, Arc<egui::ColorImage>)>,
@@ -426,10 +427,10 @@ impl Runtime {
             frame.body = geometry.body;
             let pointer = pointer.unwrap_or(egui::pos2(-1.0, -1.0));
             frame.shape = [layer.radius * ppp, layer.expansion, pointer.x, pointer.y];
-            let (flare, height) = layer.notch.unwrap_or_default();
+            let (top_r, bottom_r) = layer.notch.unwrap_or_default();
             frame.notch = [
-                flare * ppp,
-                height * ppp,
+                top_r * ppp,
+                bottom_r * ppp,
                 u8::from(layer.notch.is_some()) as f32,
                 0.0,
             ];

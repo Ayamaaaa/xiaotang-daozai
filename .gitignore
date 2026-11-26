@@ -15,3 +15,13 @@
 Thumbs.db
 /编译并测试-Claude.cmd
 /编译测试版-Claude.cmd
+
+# Apple 专有字体（SF Pro / 苹方）仅限本地使用，不随仓库分发。
+# 构建前需自备字体并运行 scripts/subset-sf-pro.py、scripts/subset-pingfang.py 生成。
+/SF Pro Fonts/
+/苹方字体/
+/assets/fonts/*.otf
+/assets/fonts/*.ttf
+
+# 本地工作区数据
+/.workbuddy/
